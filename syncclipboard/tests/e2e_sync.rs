@@ -3,14 +3,15 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use syncclipboard::client::clipboard::{Clipboard, ClipboardSnapshot, ClipboardWrite};
 use syncclipboard::client::config::{AppPaths, ClientConfig};
 use syncclipboard::client::history::ClientHistoryStore;
-use syncclipboard::client::sync::{ConnectOptions, SyncEngine};
+use syncclipboard::client::sync::{ConnectOptions, EngineCommand, EngineEvent, SyncEngine};
 use syncclipboard::core::hash;
 use syncclipboard::core::model::{HistoryQueryDto, ProfileType};
 use tempfile::TempDir;
@@ -18,6 +19,7 @@ use tempfile::TempDir;
 struct FakeClipboard {
     snapshot: Mutex<ClipboardSnapshot>,
     sequence: AtomicU64,
+    read_fails: AtomicBool,
 }
 
 impl FakeClipboard {
@@ -25,6 +27,7 @@ impl FakeClipboard {
         Arc::new(Self {
             snapshot: Mutex::new(snapshot),
             sequence: AtomicU64::new(1),
+            read_fails: AtomicBool::new(false),
         })
     }
 
@@ -47,6 +50,9 @@ impl FakeClipboard {
 
 impl Clipboard for FakeClipboard {
     fn read(&self) -> Result<ClipboardSnapshot> {
+        if self.read_fails.load(Ordering::SeqCst) {
+            return Err(anyhow!("剪贴板不可读"));
+        }
         Ok(self.snapshot())
     }
 
@@ -107,6 +113,35 @@ async fn peer(server: &common::TestServer, snapshot: ClipboardSnapshot) -> Peer 
         history,
         _temp: temp,
     }
+}
+
+#[tokio::test]
+async fn manual_command_reports_failure_and_can_retry() {
+    let server = common::start_server().await;
+    let mut peer = peer(&server, ClipboardSnapshot::Empty).await;
+    peer.clipboard.read_fails.store(true, Ordering::SeqCst);
+    let mut events = peer.engine.subscribe();
+    let (commands, receiver) = tokio::sync::mpsc::channel(1);
+    let clipboard = peer.clipboard.clone();
+    let exercise = async move {
+        let mut report = async || {
+            commands.send(EngineCommand::PushClipboard).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let EngineEvent::CommandFinished(result) = events.recv().await.unwrap() {
+                        break result;
+                    }
+                }
+            })
+            .await
+            .expect("手动上传没有报告结果")
+        };
+        assert!(report().await.unwrap_err().contains("剪贴板不可读"));
+        clipboard.read_fails.store(false, Ordering::SeqCst);
+        assert_eq!(report().await, Ok(()));
+    };
+    let (result, ()) = tokio::join!(peer.engine.run_with_commands(receiver), exercise);
+    result.unwrap();
 }
 
 #[tokio::test]

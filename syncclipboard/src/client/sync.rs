@@ -39,7 +39,7 @@ struct EngineState {
     last_clipboard_sequence: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum EngineCommand {
     PushClipboard,
     PullRemote,
@@ -63,6 +63,7 @@ pub enum EngineEvent {
     Connected,
     Disconnected(String),
     Skipped(String),
+    CommandFinished(Result<(), String>),
 }
 
 pub struct ConnectOptions {
@@ -851,35 +852,8 @@ impl SyncEngine {
                     }
                 }
                 command = commands.recv() => {
-                    match command {
-                        Some(EngineCommand::PushClipboard) => {
-                            if let Err(error) = self.push_clipboard(true).await {
-                                tracing::warn!("手动推送失败: {error:#}");
-                            }
-                        }
-                        Some(EngineCommand::PullRemote) => {
-                            if let Err(error) = self.pull_remote(true).await {
-                                tracing::warn!("手动拉取失败: {error:#}");
-                            }
-                        }
-                        Some(EngineCommand::SyncNow) => {
-                            if let Err(error) = self.push_clipboard(true).await {
-                                tracing::warn!("手动同步推送失败: {error:#}");
-                            }
-                            if let Err(error) = self.pull_remote(false).await {
-                                tracing::warn!("手动同步拉取失败: {error:#}");
-                            }
-                            if let Err(error) = self.sync_history().await {
-                                tracing::warn!("手动历史同步失败: {error:#}");
-                            }
-                        }
-                        Some(EngineCommand::SyncHistory) => {
-                            if let Err(error) = self.sync_history().await {
-                                tracing::warn!("手动历史同步失败: {error:#}");
-                            }
-                        }
-                        None => break,
-                    }
+                    let Some(command) = command else { break };
+                    self.run_command(command).await;
                 }
             }
         }
@@ -887,6 +861,34 @@ impl SyncEngine {
             subscription.abort();
         }
         Ok(())
+    }
+
+    async fn run_command(&mut self, command: EngineCommand) {
+        let mut failures = Vec::new();
+        let mut record = |step, error: Option<anyhow::Error>| {
+            if let Some(error) = error {
+                let failure = format!("{step}失败：{error:#}");
+                tracing::warn!("{failure}");
+                failures.push(failure);
+            }
+        };
+        match command {
+            EngineCommand::PushClipboard => {
+                record("上传剪贴板", self.push_clipboard(true).await.err())
+            }
+            EngineCommand::PullRemote => record("拉取剪贴板", self.pull_remote(true).await.err()),
+            EngineCommand::SyncHistory => record("同步历史", self.sync_history().await.err()),
+            EngineCommand::SyncNow => {
+                record("上传剪贴板", self.push_clipboard(true).await.err());
+                record("拉取剪贴板", self.pull_remote(false).await.err());
+                record("同步历史", self.sync_history().await.err());
+            }
+        }
+        self.emit(EngineEvent::CommandFinished(if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("；"))
+        }));
     }
 
     async fn tick_clipboard(&mut self) -> Result<()> {
@@ -967,10 +969,7 @@ impl SyncEngine {
             } => {
                 tracing::info!("已下载 {profile_type} {profile_id}");
                 if self.config.sync.notify_on_downloaded {
-                    crate::client::notify::show(
-                        "SyncClipboard",
-                        &format!("已下载 {profile_type} 内容"),
-                    );
+                    crate::client::notify::show("剪贴板同步", "已更新本机剪贴板");
                 }
             }
             EngineEvent::HistorySynced { records } => {
@@ -979,6 +978,7 @@ impl SyncEngine {
             EngineEvent::Connected => tracing::info!("SignalR 已连接"),
             EngineEvent::Disconnected(reason) => tracing::warn!("SignalR 已断开: {reason}"),
             EngineEvent::Skipped(reason) => tracing::info!("已跳过: {reason}"),
+            EngineEvent::CommandFinished(_) => (),
         }
         if let Err(error) = self.events.send(event) {
             tracing::trace!("没有引擎事件订阅者: {error}");

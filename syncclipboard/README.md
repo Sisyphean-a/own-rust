@@ -12,7 +12,7 @@ SyncClipboard 的 Rust 重写，作为 `own-rust` 单仓库中的一个独立项
 - **历史同步**：版本 + 时间冲突规则、标签、标题、星标、置顶、软删除、自动清理；服务端 SQLite 表结构、迁移历史和 `SyncClipboard.json` 磁盘格式与官方兼容，官方服务端与 Rust 服务端可共用同一数据目录。
 - **客户端**：剪贴板文本/图片读写（Windows、Linux、macOS），文件列表读写（Windows、Linux）；另支持 SignalR 订阅、轮询回退、本地历史库、历史元数据双向同步、一次性 push/pull/sync、后台 `run`。
 - **远端适配器**：官方 SyncClipboard 服务端（历史 + SignalR）、WebDAV 存储、S3 存储（AWS Signature V4 / MinIO 等 S3 兼容服务）。
-- **桌面 GUI**：基于 egui 的状态、配置、历史列表与元数据编辑界面；与 CLI 共用同一同步引擎；可选编译。
+- **桌面 GUI**：中文深色界面，首页显示连接状态、手动同步和最近传输；设置、历史和运行日志单独查看。与 CLI 共用同一同步引擎，可选编译。
 - **内置服务端**：客户端可直接启用内置服务端，供局域网内其他 SyncClipboard 客户端连接。
 - **HTTPS**：服务端与内置服务端支持 PEM 证书/私钥；客户端支持忽略自签名证书（HTTP 与 SignalR 一致）。
 - **部署**：提供 Dockerfile 与 docker-compose。
