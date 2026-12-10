@@ -94,19 +94,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SyncClipboard",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1100.0, 700.0])
-                .with_min_inner_size([880.0, 560.0])
+                .with_inner_size([1000.0, 640.0])
+                .with_min_inner_size([700.0, 400.0])
                 .with_title("剪贴板同步")
                 .with_icon(egui::IconData {
                     rgba: icon::rgba(64),
                     width: 64,
                     height: 64,
                 }),
+            centered: true,
+            persist_window: false,
             ..Default::default()
         },
         Box::new(move |cc| {
             #[cfg(windows)]
-            install_native_titlebar(cc);
+            configure_native_window(cc);
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
             Ok(Box::new(app))
@@ -116,9 +118,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(windows)]
-fn install_native_titlebar(cc: &eframe::CreationContext<'_>) {
+fn configure_native_window(cc: &eframe::CreationContext<'_>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    if let Err(error) = fit_native_window(hwnd) {
+        tracing::warn!("无法按显示器工作区调整启动窗口：{error}");
+    }
+    install_native_titlebar(hwnd);
+}
+
+#[cfg(windows)]
+fn fit_native_window(hwnd: windows::Win32::Foundation::HWND) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    anyhow::ensure!(
+        unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool(),
+        "无法读取当前显示器的工作区"
+    );
+    let mut window = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut window)? };
+    let work = info.rcWork;
+    let (available_width, available_height) = (work.right - work.left, work.bottom - work.top);
+    // 工作区已排除任务栏；以外框大小限位，避免高 DPI 下连标题栏一起越界。
+    let width = (window.right - window.left).min(available_width - 32);
+    let height = (window.bottom - window.top).min(available_height - 32);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            work.left + (available_width - width) / 2,
+            work.top + (available_height - height) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_native_titlebar(hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     };
@@ -143,13 +201,6 @@ fn install_native_titlebar(cc: &eframe::CreationContext<'_>) {
         return;
     }
 
-    let Ok(handle) = cc.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
     let colorref = |color: egui::Color32| u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
     // eframe 此时尚未显示窗口。背景与文字一起设定，避免首帧使用不同主题的颜色。
     for (attribute, value) in [
@@ -203,6 +254,21 @@ enum SettingsPage {
     Sync,
 }
 
+#[derive(Clone, Copy)]
+enum SettingsAction {
+    Save,
+    Test,
+}
+
+impl SettingsAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Save => "正在保存配置…",
+            Self::Test => "正在测试连接…",
+        }
+    }
+}
+
 struct GuiApp {
     paths: AppPaths,
     config: ClientConfig,
@@ -222,7 +288,9 @@ struct GuiApp {
     connecting_since: Option<Instant>,
     pending_since: Option<Instant>,
     settings_feedback: Option<Feedback>,
-    settings_task: Option<(&'static str, mpsc::Receiver<Feedback>)>,
+    connection_feedback: Option<Feedback>,
+    settings_task: Option<(SettingsAction, Instant, mpsc::Receiver<Feedback>)>,
+    confirm_reload_config: bool,
     no_proxy: bool,
     history: Option<ClientHistoryStore>,
     records: Vec<LocalRecord>,
@@ -271,7 +339,9 @@ impl GuiApp {
             connecting_since: None,
             pending_since: None,
             settings_feedback: None,
+            connection_feedback: None,
             settings_task: None,
+            confirm_reload_config: false,
             no_proxy,
             history: None,
             records: Vec::new(),
@@ -453,7 +523,7 @@ impl GuiApp {
 
     fn ui_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("剪贴板同步").size(15.0).strong());
+            ui.strong("剪贴板同步");
             ui.add_space(16.0);
             for (tab, label) in [
                 (Tab::Overview, "同步概览"),
@@ -461,22 +531,26 @@ impl GuiApp {
                 (Tab::History, "历史"),
                 (Tab::Logs, "日志"),
             ] {
-                ui.selectable_value(&mut self.tab, tab, label);
+                if ui.add(nav_button(label, self.tab == tab)).clicked() {
+                    self.tab = tab;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (server, kind) = self
-                    .state
-                    .active_server
-                    .as_ref()
-                    .map(|remote| (remote.address.as_str(), remote.kind))
-                    .unwrap_or_else(|| {
-                        (display_server(&self.config), self.config.server.server_type)
-                    });
-                let max_width = ui.available_width().min(420.0);
+                let (scope, server, kind) = match self.state.active_server.as_ref() {
+                    Some(remote) => ("运行远端", remote.address.as_str(), remote.kind),
+                    None => (
+                        "配置远端",
+                        display_server(&self.config),
+                        self.config.server.server_type,
+                    ),
+                };
                 ui.add_sized(
-                    [max_width, 28.0],
-                    egui::Label::new(egui::RichText::new(format!("远端 · {server}")).color(MUTED))
-                        .truncate(),
+                    [ui.available_width().min(420.0), 28.0],
+                    egui::Label::new(
+                        egui::RichText::new(format!("{scope} · {server}")).color(MUTED),
+                    )
+                    .halign(egui::Align::RIGHT)
+                    .truncate(),
                 )
                 .on_hover_text(format!("{}：{server}", server_type_label(kind)));
             });
@@ -485,506 +559,644 @@ impl GuiApp {
 
     fn ui_status(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if self.tab != Tab::Overview {
-                status_dot(ui, status_color(self.state.status));
-                ui.label(self.state.status.label());
-            } else if let Some(remote) = &self.state.active_server
+            ui.set_min_height(20.0);
+            status_dot(ui, status_color(self.state.status));
+            ui.label(self.state.status.label());
+            if let Some(remote) = &self.state.active_server
                 && self.running()
             {
-                let state = |enabled| if enabled { "开启" } else { "关闭" };
+                let state = |enabled| if enabled { "开" } else { "关" };
+                ui.add_space(8.0);
                 ui.colored_label(
                     MUTED,
                     format!(
-                        "自动上传：{}　·　自动拉取：{}",
+                        "自动上传 {}　自动拉取 {}",
                         state(remote.auto_upload),
                         state(remote.auto_pull)
                     ),
                 );
-            } else {
-                ui.colored_label(MUTED, "自动剪贴板同步未运行");
             }
             if let Some(started) = self.pending_since
                 && started.elapsed() >= Duration::from_millis(150)
             {
-                ui.separator();
+                ui.add_space(8.0);
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label("正在执行操作");
+                ui.label("正在执行同步操作");
             }
         });
     }
 
     fn ui_overview(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, "同步概览");
-        ui.add_space(16.0);
-        section().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("当前剪贴板").size(15.0).strong());
-                ui.add_space(8.0);
-                status_dot(ui, status_color(self.state.status));
-                ui.label(
-                    egui::RichText::new(self.state.status.label())
-                        .color(status_color(self.state.status)),
-                );
-                if self
-                    .connecting_since
-                    .is_some_and(|start| start.elapsed() >= Duration::from_millis(150))
-                {
-                    ui.add(egui::Spinner::new().size(16.0));
-                }
-            });
-            if let Some(error) = self.state.connection_error.as_deref() {
-                ui.add_space(8.0);
-                ui.colored_label(DANGER, error);
-            } else if !self.running() && !self.config.server.is_configured() {
-                ui.add_space(8.0);
-                ui.colored_label(MUTED, "尚未配置远端。添加服务器后即可在设备间同步。");
-            }
-            ui.add_space(16.0);
-
-            let reason = self.command_unavailable();
-            ui.horizontal_wrapped(|ui| {
-                if self.state.status == Connection::Connecting {
-                    if ui.button("取消连接").clicked() {
-                        self.stop_sync();
-                    }
-                } else if self.running() {
-                    if ui
-                        .add_enabled(reason.is_none(), primary("立即同步"))
-                        .on_disabled_hover_text(reason.unwrap_or_default())
-                        .on_hover_text(
-                            if self
-                                .state
-                                .active_server
-                                .as_ref()
-                                .is_some_and(|remote| remote.history_sync)
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                section().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let configured = self.config.server.is_configured();
+                    let connecting = self.state.status == Connection::Connecting;
+                    let running = self.running();
+                    let reason = self.command_unavailable();
+                    ui.horizontal(|ui| {
+                        subheading(ui, "剪贴板同步");
+                        if self
+                            .connecting_since
+                            .is_some_and(|start| start.elapsed() >= Duration::from_millis(150))
+                        {
+                            ui.add(egui::Spinner::new().size(16.0));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if connecting {
+                                if ui.button("取消连接").clicked() {
+                                    self.stop_sync();
+                                }
+                            } else if running {
+                                if ui
+                                    .add_enabled(reason.is_none(), primary("立即同步"))
+                                    .on_disabled_hover_text(reason.unwrap_or_default())
+                                    .on_hover_text(
+                                        if self
+                                            .state
+                                            .active_server
+                                            .as_ref()
+                                            .is_some_and(|remote| remote.history_sync)
+                                        {
+                                            "同步剪贴板与历史记录"
+                                        } else {
+                                            "同步当前剪贴板"
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    self.send_command(EngineCommand::SyncNow);
+                                }
+                            } else if !configured {
+                                if ui.add(primary("配置远端")).clicked() {
+                                    self.settings_page = SettingsPage::Remote;
+                                    self.tab = Tab::Settings;
+                                }
+                            } else if ui
+                                .add_enabled(self.settings_task.is_none(), primary("启动同步"))
+                                .on_disabled_hover_text("请等待设置任务完成")
+                                .clicked()
                             {
-                                "同步剪贴板，同时同步历史记录"
-                            } else {
-                                "只同步当前剪贴板"
-                            },
-                        )
-                        .clicked()
-                    {
-                        self.send_command(EngineCommand::SyncNow);
+                                self.start_sync();
+                            }
+                        });
+                    });
+                    if let Some(error) = self.state.connection_error.as_deref() {
+                        ui.colored_label(DANGER, error);
+                    } else if !running && !configured {
+                        ui.colored_label(MUTED, "尚未配置远端。添加服务器后即可在设备间同步。");
+                    } else if connecting {
+                        ui.colored_label(MUTED, "正在连接远端…");
+                    } else if !running {
+                        ui.colored_label(MUTED, "同步未启动。启动后将使用已保存的配置。");
                     }
-                } else if !self.config.server.is_configured() {
-                    if ui.add(primary("配置远端")).clicked() {
-                        self.settings_page = SettingsPage::Remote;
-                        self.tab = Tab::Settings;
+                    if running && !connecting {
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, command) in [
+                                ("上传本机剪贴板", EngineCommand::PushClipboard),
+                                ("拉取远端剪贴板", EngineCommand::PullRemote),
+                            ] {
+                                if ui
+                                    .add_enabled(reason.is_none(), egui::Button::new(label))
+                                    .on_disabled_hover_text(reason.unwrap_or_default())
+                                    .clicked()
+                                {
+                                    self.send_command(command);
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(quiet_button("停止同步")).clicked() {
+                                        self.stop_sync();
+                                    }
+                                },
+                            );
+                        });
                     }
-                } else if ui
-                    .add_enabled(self.settings_task.is_none(), primary("启动同步"))
-                    .clicked()
-                {
-                    self.start_sync();
-                }
+                    if let Some(feedback) = &self.state.feedback {
+                        show_feedback(ui, feedback);
+                    }
+                });
 
-                for (label, command) in [
-                    ("上传本机剪贴板", EngineCommand::PushClipboard),
-                    ("拉取远端剪贴板", EngineCommand::PullRemote),
-                ] {
-                    if ui
-                        .add_enabled(reason.is_none(), egui::Button::new(label))
-                        .on_disabled_hover_text(reason.unwrap_or_default())
-                        .clicked()
-                    {
-                        self.send_command(command);
-                    }
-                }
-                if self.running()
-                    && self.state.status != Connection::Connecting
-                    && ui.button("停止同步").clicked()
-                {
-                    self.stop_sync();
-                }
-            });
-            if let Some(feedback) = &self.state.feedback {
                 ui.add_space(8.0);
-                show_feedback(ui, feedback);
-            }
-        });
-
-        ui.add_space(24.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("最近传输").size(15.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("查看日志").clicked() {
-                    self.tab = Tab::Logs;
+                ui.horizontal(|ui| {
+                    subheading(ui, "最近传输");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(quiet_button("查看日志")).clicked() {
+                            self.tab = Tab::Logs;
+                        }
+                    });
+                });
+                table_header().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    transfer_row(ui, "时间", "方向", "类型", true);
+                });
+                if self.state.transfers.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label("本次运行还没有传输记录");
+                    ui.colored_label(MUTED, "完成一次上传或拉取后，记录会显示在这里。");
+                }
+                for (time, direction, profile_type) in &self.state.transfers {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 0))
+                        .show(ui, |ui| {
+                            transfer_row(ui, time, direction, profile_label(*profile_type), false);
+                        });
+                    ui.separator();
                 }
             });
-        });
-        ui.separator();
-        if self.state.transfers.is_empty() {
-            ui.add_space(16.0);
-            ui.colored_label(MUTED, "本次运行还没有传输记录。");
-        }
-        for (time, direction, profile_type) in &self.state.transfers {
-            ui.horizontal(|ui| {
-                ui.set_min_height(32.0);
-                ui.monospace(time);
-                ui.add_space(16.0);
-                ui.label(direction.as_str());
-                ui.colored_label(MUTED, profile_label(*profile_type));
-            });
-            ui.separator();
-        }
     }
 
     fn run_settings_task(
         &mut self,
         ctx: &egui::Context,
-        label: &'static str,
+        action: SettingsAction,
         work: impl FnOnce() -> Feedback + Send + 'static,
     ) {
-        self.settings_feedback = None;
+        *self.settings_result(action) = None;
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         match std::thread::Builder::new().spawn(move || {
             let _ = tx.send(work());
             repaint.request_repaint();
         }) {
-            Ok(_) => self.settings_task = Some((label, rx)),
+            Ok(_) => self.settings_task = Some((action, Instant::now(), rx)),
             Err(error) => {
-                self.settings_feedback = Some(Feedback {
-                    text: format!("无法启动设置任务：{error}"),
+                *self.settings_result(action) = Some(Feedback {
+                    text: format!("无法启动设置任务：{error}。请重试。"),
                     error: true,
                 });
             }
         }
     }
 
+    fn settings_result(&mut self, action: SettingsAction) -> &mut Option<Feedback> {
+        match action {
+            SettingsAction::Save => &mut self.settings_feedback,
+            SettingsAction::Test => &mut self.connection_feedback,
+        }
+    }
+
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, "设置");
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.settings_page, SettingsPage::Remote, "远端连接");
-            ui.selectable_value(&mut self.settings_page, SettingsPage::Sync, "同步偏好");
-        });
-        ui.add_space(12.0);
+        let idle = self.settings_task.is_none();
         egui::Panel::bottom("settings_actions")
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 12)))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
             .show(ui, |ui| {
-                if let Some((label, _)) = &self.settings_task {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(*label);
-                    });
-                    ui.add_space(8.0);
-                } else if let Some(feedback) = self.settings_feedback.as_ref() {
+                if let Some(feedback) = &self.settings_feedback {
                     show_feedback(ui, feedback);
-                    ui.add_space(8.0);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let idle = self.settings_task.is_none();
-                    if ui.add_enabled(idle, primary("保存配置")).clicked() {
-                        self.config.sync.max_file_bytes =
-                            self.max_file_mb.saturating_mul(1024 * 1024);
-                        let (config, paths) = (self.config.clone(), self.paths.clone());
-                        self.run_settings_task(ui.ctx(), "正在保存配置…", move || {
-                            save_settings(config, paths)
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        ui.menu_button("配置文件", |ui| {
+                            if ui.button("重新读取配置").clicked() {
+                                self.confirm_reload_config = true;
+                                ui.close();
+                            }
+                            if ui.button("打开数据目录").clicked() {
+                                self.open_data_dir();
+                                ui.close();
+                            }
                         });
+                    })
+                    .response
+                    .on_disabled_hover_text("请等待当前设置任务完成");
+                    if let Some((action, start, _)) = &self.settings_task {
+                        task_status(ui, action.label(), *start);
+                    } else if self.settings_feedback.is_none() {
+                        ui.colored_label(MUTED, "保存后，重新启动同步才会生效");
                     }
-                    if self.settings_page == SettingsPage::Remote
-                        && ui
-                            .add_enabled(idle, egui::Button::new("测试连接"))
-                            .on_hover_text("使用当前填写的配置，不保存或启动同步")
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(idle, primary("保存配置"))
+                            .on_disabled_hover_text("请等待当前设置任务完成")
                             .clicked()
-                    {
-                        let (config, no_proxy) = (self.config.clone(), self.no_proxy);
-                        self.run_settings_task(ui.ctx(), "正在测试连接…", move || {
-                            match test_remote_connection(&config, no_proxy) {
-                                Ok(()) => Feedback {
-                                    text: "连接测试通过。未保存配置，也未启动同步。".into(),
-                                    error: false,
-                                },
-                                Err(error) => Feedback {
-                                    text: format!("连接测试失败：{error}"),
-                                    error: true,
-                                },
-                            }
-                        });
-                    }
-                    if ui
-                        .add_enabled(idle, egui::Button::new("重新读取配置"))
-                        .on_hover_text("放弃尚未保存的修改")
-                        .clicked()
-                    {
-                        self.settings_feedback = Some(match ClientConfig::load(&self.paths) {
-                            Ok(config) => {
-                                self.max_file_mb =
-                                    (config.sync.max_file_bytes / (1024 * 1024)).max(1);
-                                self.config = config;
-                                Feedback {
-                                    text: "已重新读取配置".into(),
-                                    error: false,
-                                }
-                            }
-                            Err(error) => Feedback {
-                                text: format!("无法读取配置：{error}。请检查数据目录。"),
-                                error: true,
-                            },
-                        });
-                    }
-                    if ui.button("打开数据目录").clicked() {
-                        let command = if cfg!(windows) {
-                            "explorer"
-                        } else if cfg!(target_os = "macos") {
-                            "open"
-                        } else {
-                            "xdg-open"
-                        };
-                        if let Err(error) = std::process::Command::new(command)
-                            .arg(&self.paths.root)
-                            .spawn()
                         {
-                            self.settings_feedback = Some(Feedback {
-                                text: format!("无法打开数据目录：{error}"),
-                                error: true,
+                            self.config.sync.max_file_bytes =
+                                self.max_file_mb.saturating_mul(1024 * 1024);
+                            let (config, paths) = (self.config.clone(), self.paths.clone());
+                            self.run_settings_task(ui.ctx(), SettingsAction::Save, move || {
+                                save_settings(config, paths)
                             });
                         }
-                    }
+                    });
                 });
             });
 
-        egui::ScrollArea::vertical()
-            .id_salt(self.settings_page as u8)
+        egui::Panel::left("settings_nav")
+            .exact_size(160.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
             .show(ui, |ui| {
-                if self.settings_task.is_some() {
-                    ui.disable();
-                }
-                ui.set_max_width(580.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                match self.settings_page {
-                    SettingsPage::Remote => {
-                        ui.strong("服务器类型");
-                        egui::ComboBox::from_id_salt("server_type")
-                            .selected_text(server_type_label(self.config.server.server_type))
-                            .show_ui(ui, |ui| {
-                                for server_type in
-                                    [ServerType::Official, ServerType::Webdav, ServerType::S3]
-                                {
-                                    ui.selectable_value(
-                                        &mut self.config.server.server_type,
-                                        server_type,
-                                        server_type_label(server_type),
-                                    );
-                                }
-                            });
-                        form_text(
-                            ui,
-                            "服务器地址",
-                            &mut self.config.server.server_address,
-                            false,
-                        );
-                        form_text(ui, "用户名", &mut self.config.server.user_name, false);
-                        form_text(
-                            ui,
-                            "密码",
-                            &mut self.config.server.password,
-                            !self.show_password,
-                        );
-                        ui.checkbox(&mut self.show_password, "显示密码");
-                        if self.config.server.server_type == ServerType::S3 {
-                            form_text(ui, "S3 存储桶", &mut self.config.server.s3_bucket, false);
-                            form_text(ui, "S3 区域", &mut self.config.server.s3_region, false);
-                            form_text(
-                                ui,
-                                "S3 对象前缀",
-                                &mut self.config.server.s3_object_prefix,
-                                false,
-                            );
-                            ui.checkbox(
-                                &mut self.config.server.s3_force_path_style,
-                                "使用路径样式",
-                            );
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.config.sync.use_system_proxy, "使用系统代理");
-                        ui.checkbox(
-                            &mut self.config.sync.ignore_certificate_errors,
-                            "忽略证书错误",
-                        );
-                    }
-                    SettingsPage::Sync => {
-                        ui.strong("同步方向");
-                        ui.checkbox(&mut self.config.sync.sync_switch_on, "自动同步剪贴板");
-                        ui.checkbox(&mut self.config.sync.history_sync_on, "自动同步历史记录")
-                            .on_hover_text(
-                                "关闭后不批量同步历史，当前剪贴板同步和本地记录仍可用。",
-                            );
-                        ui.checkbox(&mut self.config.sync.push_switch_on, "上传本机剪贴板");
-                        ui.checkbox(&mut self.config.sync.pull_switch_on, "拉取远端剪贴板");
-                        ui.checkbox(&mut self.config.sync.do_not_upload_when_cut, "剪切时不上传");
-                        ui.separator();
-                        ui.strong("同步频率与大小");
-                        ui.horizontal(|ui| {
-                            ui.label("轮询间隔");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.sync.interval_seconds)
-                                    .range(1..=3600)
-                                    .suffix(" 秒"),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("内容大小上限");
-                            ui.add(
-                                egui::DragValue::new(&mut self.max_file_mb)
-                                    .range(1..=4096)
-                                    .suffix(" MB"),
-                            );
-                        });
-                        ui.separator();
-                        ui.strong("桌面行为");
-                        ui.checkbox(&mut self.config.sync.start_at_login, "登录时启动");
-                        ui.checkbox(&mut self.config.sync.notify_on_downloaded, "拉取后显示通知");
-                        ui.checkbox(
-                            &mut self.config.sync.notify_on_manual_upload,
-                            "手动上传后显示通知",
-                        );
+                for (page, label) in [
+                    (SettingsPage::Remote, "远端连接"),
+                    (SettingsPage::Sync, "同步偏好"),
+                ] {
+                    if ui
+                        .add(
+                            nav_button(label, self.settings_page == page)
+                                .min_size(egui::vec2(ui.available_width(), 36.0))
+                                .right_text(egui::Atom::grow()),
+                        )
+                        .clicked()
+                    {
+                        self.settings_page = page;
                     }
                 }
             });
+        egui::ScrollArea::vertical()
+            .id_salt(self.settings_page as u8)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(760.0));
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        match self.settings_page {
+                            SettingsPage::Remote => self.ui_remote_settings(ui, idle),
+                            SettingsPage::Sync => {
+                                ui.add_enabled_ui(idle, |ui| self.ui_sync_settings(ui));
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn ui_remote_settings(&mut self, ui: &mut egui::Ui, idle: bool) {
+        ui.horizontal(|ui| {
+            subheading(ui, "远端连接");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(idle, egui::Button::new("测试连接"))
+                    .on_hover_text("测试当前填写的配置，不保存或启动同步")
+                    .on_disabled_hover_text("请等待当前设置任务完成")
+                    .clicked()
+                {
+                    let (config, no_proxy) = (self.config.clone(), self.no_proxy);
+                    self.run_settings_task(ui.ctx(), SettingsAction::Test, move || {
+                        match test_remote_connection(&config, no_proxy) {
+                            Ok(()) => Feedback {
+                                text: "连接测试通过，未保存配置。".into(),
+                                error: false,
+                            },
+                            Err(error) => Feedback {
+                                text: format!("连接测试失败：{error}。检查连接设置后重试。"),
+                                error: true,
+                            },
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(feedback) = &self.connection_feedback {
+            show_feedback(ui, feedback);
+        }
+        ui.separator();
+        let server = &mut self.config.server;
+        let sync = &mut self.config.sync;
+        let mut changed = false;
+        ui.add_enabled_ui(idle, |ui| {
+            ui.columns(2, |cols| {
+                let label = field_label(&mut cols[0], "服务器类型");
+                let before = server.server_type;
+                egui::ComboBox::from_id_salt("server_type")
+                    .width(cols[0].available_width())
+                    .selected_text(server_type_label(server.server_type))
+                    .show_ui(&mut cols[0], |ui| {
+                        for kind in [ServerType::Official, ServerType::Webdav, ServerType::S3] {
+                            ui.selectable_value(
+                                &mut server.server_type,
+                                kind,
+                                server_type_label(kind),
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                changed |= server.server_type != before;
+                changed |= form_text(
+                    &mut cols[1],
+                    "服务器地址",
+                    &mut server.server_address,
+                    false,
+                )
+                .changed();
+            });
+            ui.columns(2, |cols| {
+                let user = cols[0]
+                    .horizontal(|ui| {
+                        ui.set_min_height(28.0);
+                        field_label(ui, "用户名")
+                    })
+                    .inner;
+                changed |= text_field(&mut cols[0], &mut server.user_name, false)
+                    .labelled_by(user.id)
+                    .changed();
+                let password = cols[1]
+                    .horizontal(|ui| {
+                        let label = field_label(ui, "密码");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let action = if self.show_password {
+                                "隐藏密码"
+                            } else {
+                                "显示密码"
+                            };
+                            if ui.add(quiet_button(action)).clicked() {
+                                self.show_password = !self.show_password;
+                            }
+                        });
+                        label
+                    })
+                    .inner;
+                changed |= text_field(&mut cols[1], &mut server.password, !self.show_password)
+                    .labelled_by(password.id)
+                    .changed();
+            });
+            if server.server_type == ServerType::S3 {
+                settings_group(ui, "S3 存储");
+                ui.columns(2, |cols| {
+                    changed |=
+                        form_text(&mut cols[0], "存储桶", &mut server.s3_bucket, false).changed();
+                    changed |=
+                        form_text(&mut cols[1], "区域", &mut server.s3_region, false).changed();
+                });
+                changed |= form_text(ui, "对象前缀", &mut server.s3_object_prefix, false).changed();
+                changed |= ui
+                    .checkbox(&mut server.s3_force_path_style, "使用路径样式")
+                    .changed();
+            }
+            settings_group(ui, "网络与证书");
+            ui.columns(2, |cols| {
+                changed |= cols[0]
+                    .checkbox(&mut sync.use_system_proxy, "使用系统代理")
+                    .changed();
+                changed |= cols[1]
+                    .checkbox(&mut sync.ignore_certificate_errors, "忽略证书错误")
+                    .on_hover_text("仅用于可信测试环境；开启后无法验证服务器身份")
+                    .changed();
+                if sync.ignore_certificate_errors {
+                    cols[1].colored_label(WARNING, "已关闭服务器证书验证");
+                }
+            });
+        })
+        .response
+        .on_disabled_hover_text("请等待当前设置任务完成");
+        if changed {
+            self.connection_feedback = None;
+        }
+    }
+
+    fn ui_sync_settings(&mut self, ui: &mut egui::Ui) {
+        let sync = &mut self.config.sync;
+        subheading(ui, "同步偏好");
+        ui.separator();
+        ui.columns(2, |cols| {
+            cols[0].strong("自动同步");
+            cols[0].checkbox(&mut sync.sync_switch_on, "自动同步剪贴板");
+            cols[0]
+                .checkbox(&mut sync.history_sync_on, "自动同步历史记录")
+                .on_hover_text("关闭后不批量同步历史，当前剪贴板同步和本地记录仍可用。");
+            cols[0].checkbox(&mut sync.push_switch_on, "上传本机剪贴板");
+            cols[0].checkbox(&mut sync.pull_switch_on, "拉取远端剪贴板");
+            cols[0].checkbox(&mut sync.do_not_upload_when_cut, "剪切时不上传");
+
+            cols[1].strong("频率与大小");
+            cols[1].columns(2, |cols| {
+                let label = field_label(&mut cols[0], "轮询间隔");
+                cols[0]
+                    .add(
+                        egui::DragValue::new(&mut sync.interval_seconds)
+                            .range(1..=3600)
+                            .suffix(" 秒"),
+                    )
+                    .labelled_by(label.id);
+                let label = field_label(&mut cols[1], "内容大小上限");
+                cols[1]
+                    .add(
+                        egui::DragValue::new(&mut self.max_file_mb)
+                            .range(1..=4096)
+                            .suffix(" MB"),
+                    )
+                    .labelled_by(label.id);
+            });
+            settings_group(&mut cols[1], "桌面行为");
+            cols[1].checkbox(&mut sync.start_at_login, "登录时启动");
+            cols[1].checkbox(&mut sync.notify_on_downloaded, "拉取后显示通知");
+            cols[1].checkbox(&mut sync.notify_on_manual_upload, "手动上传后显示通知");
+        });
+    }
+
+    fn reload_config(&mut self) {
+        self.settings_feedback = Some(match ClientConfig::load(&self.paths) {
+            Ok(config) => {
+                self.max_file_mb = (config.sync.max_file_bytes / (1024 * 1024)).max(1);
+                self.config = config;
+                self.show_password = false;
+                self.connection_feedback = None;
+                Feedback {
+                    text: "已重新读取配置。".into(),
+                    error: false,
+                }
+            }
+            Err(error) => Feedback {
+                text: format!("无法读取配置：{error}。请检查数据目录。"),
+                error: true,
+            },
+        });
+    }
+
+    fn open_data_dir(&mut self) {
+        let command = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if let Err(error) = std::process::Command::new(command)
+            .arg(&self.paths.root)
+            .spawn()
+        {
+            self.settings_feedback = Some(Feedback {
+                text: format!("无法打开数据目录：{error}。请检查目录是否存在。"),
+                error: true,
+            });
+        }
     }
 
     fn ui_history(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, "剪贴板历史");
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            let search = ui.label("搜索");
-            let mut changed = ui
-                .add(egui::TextEdit::singleline(&mut self.filter_search).desired_width(160.0))
-                .labelled_by(search.id)
-                .changed();
-            ui.menu_button("内容类型", |ui| {
-                if ui.button("选择全部").clicked() {
-                    self.filter_types = ProfileTypeFilter::ALL;
-                    changed = true;
-                }
-                for profile_type in [
-                    ProfileType::Text,
-                    ProfileType::Image,
-                    ProfileType::File,
-                    ProfileType::Group,
-                ] {
-                    let mut shown = self.filter_types.contains(profile_type);
-                    if ui
-                        .checkbox(&mut shown, profile_label(profile_type))
-                        .changed()
-                    {
-                        self.filter_types.0 ^= profile_type.bit();
+        table_header().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let search = ui.label("搜索");
+                let mut changed = ui
+                    .add(egui::TextEdit::singleline(&mut self.filter_search).desired_width(160.0))
+                    .labelled_by(search.id)
+                    .changed();
+                ui.menu_button("内容类型", |ui| {
+                    if ui.button("选择全部").clicked() {
+                        self.filter_types = ProfileTypeFilter::ALL;
                         changed = true;
                     }
+                    for kind in [
+                        ProfileType::Text,
+                        ProfileType::Image,
+                        ProfileType::File,
+                        ProfileType::Group,
+                    ] {
+                        let mut shown = self.filter_types.contains(kind);
+                        if ui.checkbox(&mut shown, profile_label(kind)).changed() {
+                            self.filter_types.0 ^= kind.bit();
+                            changed = true;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(
+                    self.filter_types
+                        .included_types()
+                        .into_iter()
+                        .map(profile_label)
+                        .collect::<Vec<_>>()
+                        .join("、"),
+                );
+                changed |= ui.checkbox(&mut self.filter_starred, "仅星标").changed();
+                changed |= ui.checkbox(&mut self.filter_untagged, "仅无标签").changed();
+                changed |= ui
+                    .checkbox(&mut self.filter_show_deleted, "显示已删除")
+                    .changed();
+                if changed {
+                    self.filter_page = 1;
+                    self.needs_history_refresh = true;
                 }
-            })
-            .response
-            .on_hover_text(
-                self.filter_types
-                    .included_types()
-                    .into_iter()
-                    .map(profile_label)
-                    .collect::<Vec<_>>()
-                    .join("、"),
-            );
-            changed |= ui.checkbox(&mut self.filter_starred, "仅星标").changed();
-            changed |= ui.checkbox(&mut self.filter_untagged, "仅无标签").changed();
-            changed |= ui
-                .checkbox(&mut self.filter_show_deleted, "显示已删除")
-                .changed();
-            if changed {
-                self.filter_page = 1;
-                self.needs_history_refresh = true;
-            }
-            if ui.button("刷新列表").clicked() {
-                self.needs_history_refresh = true;
-            }
-            if ui
-                .add_enabled(self.filter_page > 1, egui::Button::new("上一页"))
-                .on_disabled_hover_text("已是第一页")
-                .clicked()
-            {
-                self.filter_page -= 1;
-                self.needs_history_refresh = true;
-            }
-            ui.label(format!("第 {} 页", self.filter_page));
-            if ui.button("下一页").clicked() {
-                self.filter_page = self.filter_page.saturating_add(1);
-                self.needs_history_refresh = true;
-            }
+                if ui.add(quiet_button("刷新列表")).clicked() {
+                    self.needs_history_refresh = true;
+                }
+            });
         });
+        ui.add_space(8.0);
         if let Some(error) = &self.history_error {
             ui.colored_label(DANGER, error);
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.add_sized([96.0, 28.0], egui::Label::new("类型"));
-            ui.label("内容、标签与状态");
+        egui::Panel::bottom("history_pages")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(MUTED, format!("本页 {} 条", self.records.len()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("下一页").clicked() {
+                            self.filter_page = self.filter_page.saturating_add(1);
+                            self.needs_history_refresh = true;
+                        }
+                        ui.label(format!("第 {} 页", self.filter_page));
+                        if ui
+                            .add_enabled(self.filter_page > 1, egui::Button::new("上一页"))
+                            .on_disabled_hover_text("已是第一页")
+                            .clicked()
+                        {
+                            self.filter_page -= 1;
+                            self.needs_history_refresh = true;
+                        }
+                    });
+                });
+            });
+        table_header().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (width, label) in history_widths(ui).into_iter().zip(["类型", "内容", "状态"])
+                {
+                    table_cell(ui, width, egui::RichText::new(label).color(MUTED).strong());
+                }
+            });
         });
-        ui.separator();
 
         let mut selection = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.records.is_empty() && self.history_error.is_none() {
-                ui.add_space(16.0);
-                ui.colored_label(
-                    MUTED,
-                    "没有匹配的记录。可调整筛选条件，或复制一段内容后刷新。",
-                );
-            }
-            for record in &self.records {
-                ui.push_id((&record.hash, record.profile_type), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [96.0, 32.0],
-                            egui::Label::new(profile_label(record.profile_type)),
-                        );
+        egui::ScrollArea::vertical()
+            .id_salt("history_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.records.is_empty() && self.history_error.is_none() {
+                    ui.add_space(12.0);
+                    ui.label("本页没有匹配的记录");
+                    ui.colored_label(MUTED, "可调整筛选条件，或复制内容后刷新。");
+                }
+                for record in &self.records {
+                    ui.push_id((&record.hash, record.profile_type), |ui| {
                         let text = record
                             .title
                             .as_deref()
                             .filter(|title| !title.is_empty())
                             .unwrap_or(&record.text);
-                        let mut title = if text.is_empty() {
+                        let title = if text.is_empty() {
                             profile_label(record.profile_type).into()
                         } else {
                             text.replace(['\r', '\n'], " ")
                         };
-                        if let Some(tags) = &record.tags
+                        let content = if let Some(tags) = &record.tags
                             && !tags.is_empty()
                         {
-                            title.push_str(&format!(" · {}", tags.join("、")));
-                        }
+                            format!("{title} · {}", tags.join("、"))
+                        } else {
+                            title
+                        };
+                        let mut states = Vec::new();
                         if record.starred {
-                            title.push_str(" · 星标");
+                            states.push("星标");
                         }
                         if record.pinned {
-                            title.push_str(" · 已置顶");
+                            states.push("置顶");
                         }
                         if record.is_deleted {
-                            title.push_str(" · 已删除");
+                            states.push("已删除");
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(title.as_str())
-                                    .truncate()
-                                    .min_size(egui::vec2(28.0, 32.0))
-                                    .frame_when_inactive(false),
-                            )
-                            .on_hover_text(title.chars().take(320).collect::<String>())
-                            .clicked()
-                        {
-                            selection = Some((
-                                record.profile_type,
-                                record.hash.clone(),
-                                record.title.clone(),
-                                record.tags.clone(),
-                            ));
-                        }
+                        let status = states.join(" · ");
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(12, 0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let [kind, body, flags] = history_widths(ui);
+                                    table_cell(
+                                        ui,
+                                        kind,
+                                        egui::RichText::new(profile_label(record.profile_type))
+                                            .color(MUTED),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [body, 32.0],
+                                            quiet_button(&content)
+                                                .truncate()
+                                                .right_text(egui::Atom::grow()),
+                                        )
+                                        .on_hover_text(
+                                            content.chars().take(320).collect::<String>(),
+                                        )
+                                        .clicked()
+                                    {
+                                        selection = Some((
+                                            record.profile_type,
+                                            record.hash.clone(),
+                                            record.title.clone(),
+                                            record.tags.clone(),
+                                        ));
+                                    }
+                                    table_cell(ui, flags, egui::RichText::new(status).color(MUTED));
+                                });
+                            });
                     });
-                });
-                ui.separator();
-            }
-        });
+                    ui.separator();
+                }
+            });
         if let Some((profile_type, hash, title, tags)) = selection {
             self.selected = Some((profile_type, hash));
             self.edit_title = title.unwrap_or_default();
@@ -1001,11 +1213,25 @@ impl GuiApp {
         let modal = egui::Modal::new(egui::Id::unique("history_detail")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading("编辑历史记录");
-            ui.label(format!(
-                "{} · 版本 {}",
-                profile_label(record.profile_type),
-                record.version
-            ));
+            ui.colored_label(
+                MUTED,
+                format!(
+                    "{} · 版本 {}",
+                    profile_label(record.profile_type),
+                    record.version
+                ),
+            );
+            if !record.text.is_empty() {
+                table_header().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(record.text.as_str())
+                            .truncate()
+                            .selectable(false),
+                    )
+                    .on_hover_text(record.text.chars().take(320).collect::<String>());
+                });
+            }
             ui.add_space(8.0);
             form_text(ui, "标题", &mut self.edit_title, false);
             form_text(ui, "标签（用逗号分隔）", &mut self.edit_tags, false);
@@ -1091,33 +1317,40 @@ impl GuiApp {
     }
 
     fn ui_logs(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            page_title(ui, "运行日志");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !self.state.logs.is_empty(),
-                        egui::Button::new("清空日志视图"),
-                    )
-                    .on_disabled_hover_text("当前没有日志")
-                    .clicked()
-                {
-                    self.confirm_clear_logs = true;
-                }
+        table_header().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("本次运行");
+                ui.colored_label(MUTED, format!("{} 条", self.state.logs.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.state.logs.is_empty(), quiet_button("清空日志视图"))
+                        .on_disabled_hover_text("当前没有日志")
+                        .clicked()
+                    {
+                        self.confirm_clear_logs = true;
+                    }
+                });
             });
         });
-        ui.add_space(8.0);
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
+        egui::Frame::new()
+            .fill(PANEL)
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                if self.state.logs.is_empty() {
-                    ui.add_space(16.0);
-                    ui.colored_label(MUTED, "当前没有日志。新的运行事件会显示在这里。");
-                }
-                for line in &self.state.logs {
-                    ui.monospace(line);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("runtime_log")
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if self.state.logs.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label("当前没有日志");
+                            ui.colored_label(MUTED, "新的运行事件会显示在这里。");
+                        }
+                        for line in &self.state.logs {
+                            ui.add(egui::Label::new(egui::RichText::new(line).monospace()).wrap());
+                        }
+                    });
             });
     }
 }
@@ -1129,7 +1362,7 @@ const HOVER: egui::Color32 = egui::Color32::from_rgb(26, 37, 55);
 const LINE: egui::Color32 = egui::Color32::from_rgb(37, 50, 68);
 const TEXT: egui::Color32 = egui::Color32::from_rgb(221, 235, 255);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(143, 166, 191);
-const CONTROL_LINE: egui::Color32 = egui::Color32::from_rgb(95, 112, 132);
+const CONTROL_LINE: egui::Color32 = egui::Color32::from_rgb(127, 147, 171);
 const PRIMARY: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
 const SUCCESS: egui::Color32 = egui::Color32::from_rgb(16, 185, 129);
 const WARNING: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
@@ -1162,15 +1395,17 @@ fn install_theme(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
         style.spacing.interact_size = egui::vec2(28.0, 32.0);
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.animation_time = 0.12;
         let v = &mut style.visuals;
+        v.override_text_color = Some(TEXT);
         v.panel_fill = CANVAS;
         v.window_fill = PANEL;
         v.window_corner_radius = 12.into();
         v.extreme_bg_color = CANVAS;
         v.faint_bg_color = SURFACE;
         v.selection.bg_fill = egui::Color32::from_rgb(21, 37, 61);
-        v.selection.stroke = Stroke::new(1.0, TEXT);
+        v.selection.stroke = Stroke::new(2.0, PRIMARY);
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
         for (widget, fill, stroke) in [
@@ -1193,20 +1428,87 @@ fn install_theme(ctx: &egui::Context) {
     });
 }
 
-fn page_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).heading().strong());
-}
-
 fn section() -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(egui::Stroke::new(1.0, LINE))
-        .inner_margin(20)
+        .inner_margin(16)
         .corner_radius(10)
 }
 
 fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(label).color(CANVAS).strong()).fill(PRIMARY)
+}
+fn subheading(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).heading().size(15.0).strong());
+}
+
+fn quiet_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(label).frame_when_inactive(false)
+}
+
+fn nav_button(label: &str, selected: bool) -> egui::Button<'_> {
+    let text = if selected {
+        egui::RichText::new(label).strong()
+    } else {
+        egui::RichText::new(label).color(MUTED)
+    };
+    egui::Button::selectable(selected, text).frame_when_inactive(selected)
+}
+
+fn table_header() -> egui::Frame {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .inner_margin(egui::Margin::symmetric(12, 4))
+}
+
+fn history_widths(ui: &egui::Ui) -> [f32; 3] {
+    let (kind, status) = (64.0, 144.0);
+    let content = ui.available_width() - kind - status - 2.0 * ui.spacing().item_spacing.x;
+    [kind, content.max(28.0), status]
+}
+
+fn transfer_row(ui: &mut egui::Ui, time: &str, direction: &str, kind: &str, heading: bool) {
+    ui.horizontal(|ui| {
+        for (index, (width, value)) in [(144.0, time), (96.0, direction), (96.0, kind)]
+            .into_iter()
+            .enumerate()
+        {
+            let text = egui::RichText::new(value);
+            let text = if heading {
+                text.color(MUTED).strong()
+            } else if index == 0 {
+                text.monospace()
+            } else {
+                text
+            };
+            table_cell(ui, width, text);
+        }
+    });
+}
+
+fn table_cell(ui: &mut egui::Ui, width: f32, text: egui::RichText) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, 28.0));
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
+}
+
+fn task_status(ui: &mut egui::Ui, label: &str, started: Instant) {
+    if started.elapsed() >= Duration::from_millis(150) {
+        ui.add(egui::Spinner::new().size(16.0));
+    }
+    ui.colored_label(MUTED, label);
+}
+
+fn settings_group(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.separator();
+    ui.strong(title);
 }
 
 fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
@@ -1268,14 +1570,20 @@ fn test_remote_connection(config: &ClientConfig, no_proxy: bool) -> anyhow::Resu
     })
 }
 
-fn form_text(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
-    let label = ui.label(egui::RichText::new(label).color(MUTED));
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(420.0)
-            .password(password),
+fn field_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.label(egui::RichText::new(label).color(MUTED))
+}
+
+fn form_text(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> egui::Response {
+    let label = field_label(ui, label);
+    text_field(ui, value, password).labelled_by(label.id)
+}
+
+fn text_field(ui: &mut egui::Ui, value: &mut String, password: bool) -> egui::Response {
+    ui.add_sized(
+        [ui.available_width(), 32.0],
+        egui::TextEdit::singleline(value).password(password),
     )
-    .labelled_by(label.id);
 }
 
 fn show_feedback(ui: &mut egui::Ui, feedback: &Feedback) {
@@ -1398,20 +1706,17 @@ impl eframe::App for GuiApp {
             egui::Frame::new()
                 .fill(PANEL)
                 .inner_margin(egui::Margin::symmetric(16, padding))
-                .stroke(egui::Stroke::new(1.0, LINE))
         };
         egui::Panel::top("top_panel")
-            .frame(bar(10))
+            .frame(bar(8))
             .show(ui, |ui| self.ui_top(ui));
         egui::Panel::bottom("status_panel")
-            .frame(bar(6))
+            .frame(bar(4))
             .show(ui, |ui| self.ui_status(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CANVAS).inner_margin(24))
+            .frame(egui::Frame::new().fill(CANVAS).inner_margin(16))
             .show(ui, |ui| match self.tab {
-                Tab::Overview => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.ui_overview(ui));
-                }
+                Tab::Overview => self.ui_overview(ui),
                 Tab::History => {
                     if self.needs_history_refresh {
                         self.refresh_history();
@@ -1456,6 +1761,18 @@ impl eframe::App for GuiApp {
                 }
                 self.confirm_clear_logs = false;
             }
+        } else if self.confirm_reload_config {
+            if let Some(confirmed) = confirmation(
+                ui.ctx(),
+                "重新读取配置",
+                "磁盘中的配置将替换当前填写的内容，未保存的修改会丢失。",
+                "重新读取配置",
+            ) {
+                if confirmed {
+                    self.reload_config();
+                }
+                self.confirm_reload_config = false;
+            }
         } else if self.selected.is_some() {
             self.ui_history_detail(ui.ctx());
         }
@@ -1463,18 +1780,19 @@ impl eframe::App for GuiApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
-        if let Some((_, result)) = &self.settings_task {
+        if let Some((action, _, result)) = &self.settings_task {
+            let action = *action;
             let feedback = match result.try_recv() {
                 Ok(feedback) => Some(feedback),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => Some(Feedback {
-                    text: "设置任务异常结束。".into(),
+                    text: "设置任务异常结束，请重试。".into(),
                     error: true,
                 }),
             };
             if let Some(feedback) = feedback {
                 self.settings_task = None;
-                self.settings_feedback = Some(feedback);
+                *self.settings_result(action) = Some(feedback);
             }
         }
         #[cfg(windows)]
