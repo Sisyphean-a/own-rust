@@ -31,7 +31,7 @@
 ## 已知取舍
 
 - 服务端兼容官方 EF Core 数据库，支持与官方服务端之间切换；客户端不读取官方客户端本地配置。
-- Windows 剪贴板支持文本、图片和文件列表；Linux/macOS 通过 arboard 支持文本与图片，文件列表尚未实现。
+- 系统剪贴板适配见 [`client/clipboard.rs`](../../../syncclipboard/src/client/clipboard.rs)。Windows 和 Linux 支持文本、图片及文件列表；macOS 只支持文本与图片。Linux 使用 arboard 的 X11 或 Wayland Data Control 后端，并在客户端运行期间保留句柄，避免写入后立即失去剪贴板所有权。
 - GUI 覆盖状态、配置、历史和一次性操作，包含系统托盘、开机启动和单实例。未实现自动更新、全局快捷键/粘贴模拟和完整 i18n。
 - 客户端实现官方 SyncClipboard、WebDAV、S3 三种远端；WebDAV/S3 仅同步当前 profile，不提供远端历史。
 - 不复刻官方桌面 UI 的视觉细节。

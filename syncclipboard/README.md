@@ -10,7 +10,7 @@ SyncClipboard 的 Rust 重写，作为 `own-rust` 单仓库中的一个独立项
 - **服务端**：HTTP / WebDAV 兼容端点、Basic 认证、当前 profile、历史记录 CRUD、传输数据上传下载、历史查询/统计/清理、SignalR 实时通知。
 - **内容类型**：文本（含大文本附加文件）、图片、单文件、多文件组（ZIP）。
 - **历史同步**：版本 + 时间冲突规则、标签、标题、星标、置顶、软删除、自动清理；服务端 SQLite 表结构、迁移历史和 `SyncClipboard.json` 磁盘格式与官方兼容，官方服务端与 Rust 服务端可共用同一数据目录。
-- **客户端**：剪贴板文本/图片/文件列表读写、SignalR 订阅、轮询回退、本地历史库、历史元数据双向同步、一次性 push/pull/sync、后台 `run`。
+- **客户端**：剪贴板文本/图片读写（Windows、Linux、macOS），文件列表读写（Windows、Linux）；另支持 SignalR 订阅、轮询回退、本地历史库、历史元数据双向同步、一次性 push/pull/sync、后台 `run`。
 - **远端适配器**：官方 SyncClipboard 服务端（历史 + SignalR）、WebDAV 存储、S3 存储（AWS Signature V4 / MinIO 等 S3 兼容服务）。
 - **桌面 GUI**：基于 egui 的状态、配置、历史列表与元数据编辑界面；与 CLI 共用同一同步引擎；可选编译。
 - **内置服务端**：客户端可直接启用内置服务端，供局域网内其他 SyncClipboard 客户端连接。
@@ -124,6 +124,8 @@ syncclipboard run
 ```
 
 只运行内置服务端（不配置远端）时，`run` 会持续提供局域网服务，直到 Ctrl+C。
+
+Linux 上，文件同步使用 X11 或支持剪贴板 Data Control 的 Wayland 会话。文件管理器复制单个或多个文件后，接收端可在目标目录手动粘贴。建议保持 GUI 或 `syncclipboard run` 运行；一次性 `pull` / `sync` 退出后，剪贴板能否保留取决于桌面环境。
 
 ### 历史命令
 

@@ -1,6 +1,6 @@
 //! 系统剪贴板读写。
 //!
-//! Windows 优先读取文件列表，其次文本/图片；写入支持文本、PNG 图片和文件列表。
+//! Windows 和 Linux 优先读取文件列表，其次文本/图片；写入支持文本、PNG 图片和文件列表。
 
 use std::path::PathBuf;
 
@@ -50,22 +50,40 @@ pub trait Clipboard: Send + Sync {
 }
 
 pub fn create_clipboard() -> std::sync::Arc<dyn Clipboard> {
-    std::sync::Arc::new(SystemClipboard)
+    std::sync::Arc::new(SystemClipboard::default())
 }
 
-pub struct SystemClipboard;
+#[derive(Default)]
+pub struct SystemClipboard {
+    // Linux 的接收方需要剪贴板所有者保持存活，不能在写入后立即关闭句柄。
+    #[cfg(target_os = "linux")]
+    clipboard: std::sync::Mutex<Option<arboard::Clipboard>>,
+}
 
 impl Clipboard for SystemClipboard {
     fn read(&self) -> Result<ClipboardSnapshot> {
-        platform_read()
+        #[cfg(windows)]
+        return platform::read();
+        #[cfg(not(windows))]
+        self.with_arboard(platform_read)
     }
 
     fn read_content(&self) -> Result<ClipboardContent> {
-        platform_read_content()
+        #[cfg(windows)]
+        return platform::read_content();
+        #[cfg(not(windows))]
+        Ok(ClipboardContent {
+            snapshot: self.read()?,
+            owner: None,
+            move_effect: false,
+        })
     }
 
     fn write(&self, content: &ClipboardWrite) -> Result<()> {
-        platform_write(content)
+        #[cfg(windows)]
+        return platform::write(content);
+        #[cfg(not(windows))]
+        self.write_arboard(content)
     }
 
     fn sequence(&self) -> u64 {
@@ -369,38 +387,22 @@ mod platform {
 }
 
 #[cfg(windows)]
-fn platform_read() -> Result<ClipboardSnapshot> {
-    platform::read()
-}
-
-#[cfg(windows)]
-fn platform_read_content() -> Result<ClipboardContent> {
-    platform::read_content()
-}
-
-#[cfg(not(windows))]
-fn platform_read_content() -> Result<ClipboardContent> {
-    Ok(ClipboardContent {
-        snapshot: platform_read()?,
-        owner: None,
-        move_effect: false,
-    })
-}
-
-#[cfg(windows)]
-fn platform_write(content: &ClipboardWrite) -> Result<()> {
-    platform::write(content)
-}
-
-#[cfg(windows)]
 fn platform_sequence() -> u64 {
     platform::sequence()
 }
 
 #[cfg(not(windows))]
-fn platform_read() -> Result<ClipboardSnapshot> {
-    use anyhow::Context;
-    let mut clipboard = arboard::Clipboard::new().context("无法打开系统剪贴板")?;
+fn platform_read(clipboard: &mut arboard::Clipboard) -> Result<ClipboardSnapshot> {
+    #[cfg(target_os = "linux")]
+    {
+        use anyhow::Context;
+        match clipboard.get().file_list() {
+            Ok(files) if !files.is_empty() => return Ok(ClipboardSnapshot::Files(files)),
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => (),
+            Err(err) => return Err(err).context("读取剪贴板文件列表失败"),
+        }
+    }
+
     if let Ok(text) = clipboard.get_text() {
         return Ok(ClipboardSnapshot::Text(text));
     }
@@ -417,35 +419,62 @@ fn platform_read() -> Result<ClipboardSnapshot> {
 }
 
 #[cfg(not(windows))]
-fn platform_write(content: &ClipboardWrite) -> Result<()> {
-    use anyhow::{Context, bail};
-    match content {
-        ClipboardWrite::Text(text) => {
-            let mut clipboard = arboard::Clipboard::new().context("无法打开系统剪贴板")?;
-            clipboard
-                .set_text(text.clone())
-                .context("写入剪贴板文本失败")?;
-            Ok(())
+impl SystemClipboard {
+    fn with_arboard<T>(&self, op: impl FnOnce(&mut arboard::Clipboard) -> Result<T>) -> Result<T> {
+        use anyhow::Context;
+        let open = || arboard::Clipboard::new().context("无法打开系统剪贴板");
+        #[cfg(target_os = "linux")]
+        {
+            let mut clipboard = self
+                .clipboard
+                .lock()
+                .map_err(|_| anyhow::anyhow!("系统剪贴板锁已损坏"))?;
+            let clipboard = match clipboard.as_mut() {
+                Some(clipboard) => clipboard,
+                None => clipboard.insert(open()?),
+            };
+            op(clipboard)
         }
-        ClipboardWrite::ImagePng(bytes) => {
-            let image = image::load_from_memory(bytes)
-                .context("无法解码剪贴板图片")?
-                .to_rgba8();
-            let (width, height) = image.dimensions();
-            let mut clipboard = arboard::Clipboard::new().context("无法打开系统剪贴板")?;
-            clipboard
-                .set_image(arboard::ImageData {
-                    width: width as usize,
-                    height: height as usize,
-                    bytes: image.into_raw().into(),
+        #[cfg(not(target_os = "linux"))]
+        op(&mut open()?)
+    }
+
+    fn write_arboard(&self, content: &ClipboardWrite) -> Result<()> {
+        use anyhow::Context;
+        match content {
+            ClipboardWrite::Text(text) => self.with_arboard(|clipboard| {
+                clipboard
+                    .set_text(text.clone())
+                    .context("写入剪贴板文本失败")
+            }),
+            ClipboardWrite::ImagePng(bytes) => {
+                let image = image::load_from_memory(bytes)
+                    .context("无法解码剪贴板图片")?
+                    .to_rgba8();
+                let (width, height) = image.dimensions();
+                self.with_arboard(|clipboard| {
+                    clipboard
+                        .set_image(arboard::ImageData {
+                            width: width as usize,
+                            height: height as usize,
+                            bytes: image.into_raw().into(),
+                        })
+                        .context("写入剪贴板图片失败")
                 })
-                .context("写入剪贴板图片失败")?;
-            Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            ClipboardWrite::Files(files) => self.with_arboard(|clipboard| {
+                clipboard
+                    .set()
+                    .file_list(files)
+                    .context("写入剪贴板文件列表失败")
+            }),
+            #[cfg(not(target_os = "linux"))]
+            ClipboardWrite::Files(_) => {
+                anyhow::bail!("当前平台的剪贴板文件写入尚未实现；文本和图片同步可用")
+            }
+            ClipboardWrite::Empty => Ok(()),
         }
-        ClipboardWrite::Files(_) => {
-            bail!("当前平台的剪贴板文件写入尚未实现；文本和图片同步可用")
-        }
-        ClipboardWrite::Empty => Ok(()),
     }
 }
 
