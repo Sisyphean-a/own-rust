@@ -1,0 +1,92 @@
+name: Publish SyncClipboard server image
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - syncclipboard/**
+      - .github/workflows/syncclipboard-server-image.yml
+  workflow_dispatch:
+
+concurrency:
+  group: syncclipboard-server-image
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/syncclipboard-server
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set image names
+        id: image
+        run: |
+          image=${IMAGE,,}
+          printf 'commit=%s:sha-%s\nlatest=%s:latest\n' "$image" "$GITHUB_SHA" "$image" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build Linux amd64 image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: syncclipboard/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.image.outputs.commit }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=SyncClipboard Server
+          cache-from: type=gha,scope=syncclipboard-server-amd64
+          cache-to: type=gha,mode=max,scope=syncclipboard-server-amd64
+
+      - name: Verify container before publishing
+        env:
+          TEST_IMAGE: ${{ steps.image.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cid=$(docker run -d --tmpfs /app/data -p 127.0.0.1::5033 \
+            -e SYNCCLIPBOARD_USERNAME=smoke -e SYNCCLIPBOARD_PASSWORD=smoke-test "$TEST_IMAGE")
+          cleanup() {
+            status=$?
+            if (( status != 0 )); then docker logs "$cid" || true; fi
+            docker rm -f "$cid" >/dev/null || true
+          }
+          trap cleanup EXIT
+          address=$(docker port "$cid" 5033/tcp)
+          curl --noproxy '*' -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
+            -u smoke:smoke-test "http://$address/api/version" -o /dev/null
+          test "$(curl --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+            "http://$address/api/version")" = 401
+          curl --noproxy '*' -fsS --max-time 5 -u smoke:smoke-test \
+            "http://$address/api/history/statistics" | jq -e '.totalCount == 0'
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the verified image
+        env:
+          COMMIT_IMAGE: ${{ steps.image.outputs.commit }}
+          LATEST_IMAGE: ${{ steps.image.outputs.latest }}
+        run: |
+          set -euo pipefail
+          docker push "$COMMIT_IMAGE"
+          docker tag "$COMMIT_IMAGE" "$LATEST_IMAGE"
+          docker push "$LATEST_IMAGE"

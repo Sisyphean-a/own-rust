@@ -25,6 +25,10 @@
 
 `server` 与 `client` 依赖 `core`，互不依赖。发布桌面版时关闭默认 `server` feature，避免构建服务端。平台剪贴板代码由 `client::clipboard` 抽象隔离。
 
+## 服务端交付
+
+[发布工作流](../../../.github/workflows/syncclipboard-server-image.yml) 使用项目 Dockerfile 构建并验证 Linux amd64 镜像，再发布到 GHCR。构建、发布与服务器切换分离：主机拉取预编译镜像，沿用自己的凭据和数据挂载，CI 不连接生产主机。部署入口见 [Docker 指南](../../../syncclipboard/README.md#docker)。
+
 ## 验证锚点
 
 - 单元测试：哈希、文本阈值、文件/多文件组归档、EF 时间解析、DTO/时间序列化、标签/标题规则。

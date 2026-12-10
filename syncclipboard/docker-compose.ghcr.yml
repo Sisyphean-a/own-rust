@@ -1,0 +1,15 @@
+services:
+  syncclipboard-server:
+    image: ${SYNCCLIPBOARD_IMAGE:-ghcr.io/sisyphean-a/syncclipboard-server:latest}
+    restart: unless-stopped
+    ports:
+      - "${SYNCCLIPBOARD_PORT:-5033}:5033"
+    environment:
+      SYNCCLIPBOARD_USERNAME: ${SYNCCLIPBOARD_USERNAME:?请设置现有账号或新账号}
+      SYNCCLIPBOARD_PASSWORD: ${SYNCCLIPBOARD_PASSWORD:?请设置现有密码或新密码}
+    volumes:
+      - type: bind
+        source: ${SYNCCLIPBOARD_DATA_DIR:?请设置服务端内容根目录的绝对路径}
+        target: /app/data
+        bind:
+          create_host_path: false

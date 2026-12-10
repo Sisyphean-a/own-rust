@@ -151,12 +151,45 @@ syncclipboard history sync
 
 ## Docker
 
+### 生产部署：从 GHCR 拉取
+
+[发布工作流](../.github/workflows/syncclipboard-server-image.yml) 在 `master` 的服务端镜像相关文件变更后运行，也可在 Actions 页选择 `master` 手动运行。GitHub 构建并验证 `linux/amd64` 镜像，成功后发布到 `ghcr.io/sisyphean-a/syncclipboard-server`，不自动部署服务器。
+
+- `latest`：最近一次发布成功的镜像。`sha-<完整 Git commit SHA>`：按源码版本选用镜像。要求镜像内容始终不变时，使用 `ghcr.io/sisyphean-a/syncclipboard-server@sha256:<digest>`。
+- 第一次发布后，在 GitHub 的包设置中确认可见性。公开包可匿名拉取；保留私有时，服务器用有包读取权限的 GitHub 账户及带 `read:packages` 的 classic PAT，通过 `docker login ghcr.io --password-stdin` 登录。工作流发布使用仓库的 `GITHUB_TOKEN`，不需要另存发布令牌。
+
+**已有 Compose 部署**：不要另起一套容器。在现有 `syncclipboard-server` 服务或 override 中，只把 `image` 改为上面的 GHCR 镜像；移除已有的 `pull_policy: never`；保留端口、凭据、Docker 网络及 `/app/data` 的宿主机挂载。然后在原 Compose 目录执行：
+
+```bash
+docker compose pull syncclipboard-server &&
+  docker compose up -d --no-deps --no-build syncclipboard-server
+```
+
+**新部署**：将 [`docker-compose.ghcr.yml`](docker-compose.ghcr.yml) 复制到服务器，手动创建数据目录，并在 Compose 文件旁创建仅部署用户可读（`0600`）的 `syncclipboard.env`。填写实际账号和密码（当前服务端的 Basic 认证不支持凭据包含冒号 `:`），不提交此文件：
+
+```dotenv
+SYNCCLIPBOARD_USERNAME='替换为实际账号'
+SYNCCLIPBOARD_PASSWORD='替换为实际密码'
+SYNCCLIPBOARD_DATA_DIR=/opt/syncclipboard-server
+# SYNCCLIPBOARD_PORT=5033
+# SYNCCLIPBOARD_IMAGE=ghcr.io/sisyphean-a/syncclipboard-server:latest
+```
+
+```bash
+docker compose --env-file syncclipboard.env -f docker-compose.ghcr.yml pull &&
+  docker compose --env-file syncclipboard.env -f docker-compose.ghcr.yml up -d --no-build
+```
+
+更新前记录已运行镜像的 tag 或 digest，并备份 `/app/data` 对应的宿主机目录（历史库在其中的 `server/` 下）。回滚时把镜像引用改回之前的版本，再执行相同的 `pull` 和 `up`；如果版本涉及不兼容的数据变更，先停服务并恢复对应备份。
+
+### 本地开发：从源码构建
+
 ```bash
 cd syncclipboard
 docker compose up -d --build
 ```
 
-容器内容根目录为 `/app/data`（历史库位于 `/app/data/server`），默认账号 `admin/admin`，端口 `5033`。
+本地开发配置使用端口 `5033` 和示例账号 `admin/admin`，不要直接用于公网。
 
 ## 测试
 
