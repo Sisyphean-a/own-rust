@@ -18,7 +18,7 @@
 cd syncclipboard
 cargo test
 cargo build --release --bins
-cargo build --release --features gui --bin syncclipboard-gui
+cargo build --profile desktop --no-default-features --features gui --bin syncclipboard-gui
 ```
 
 根目录也可运行聚合检查：

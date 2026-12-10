@@ -18,26 +18,23 @@ path = "src/bin/syncclipboard.rs"
 [[bin]]
 name = "syncclipboard-server"
 path = "src/bin/syncclipboard-server.rs"
+required-features = ["server"]
 
 [[bin]]
 name = "syncclipboard-gui"
 path = "src/bin/syncclipboard-gui.rs"
 required-features = ["gui"]
 
-[[bin]]
-name = "syncclipboard-agent"
-path = "src/bin/syncclipboard-agent.rs"
-required-features = ["desktop-agent"]
-
 [features]
-gui = ["dep:eframe", "dep:raw-window-handle", "desktop-agent"]
-desktop-agent = ["dep:tray-icon"]
+default = ["server"]
+server = ["dep:axum", "dep:axum-server", "dep:mime_guess", "dep:serde_urlencoded"]
+gui = ["dep:eframe", "dep:raw-window-handle", "dep:tray-icon"]
 
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.7", features = ["image-data"] }
-axum = { version = "0.8", features = ["multipart", "ws"] }
-axum-server = { version = "0.9", features = ["tls-rustls"] }
+axum = { version = "0.8", optional = true, features = ["multipart", "ws"] }
+axum-server = { version = "0.9", optional = true, features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -47,7 +44,7 @@ tray-icon = { version = "0.28", optional = true }
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
-mime_guess = "2"
+mime_guess = { version = "2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 percent-encoding = "2"
 regex = "1"
@@ -56,7 +53,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_urlencoded = "0.7"
+serde_urlencoded = { version = "0.7", optional = true }
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

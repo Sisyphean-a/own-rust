@@ -40,10 +40,7 @@ struct EngineState {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    feature = "desktop-agent",
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
 pub enum EngineCommand {
     PushClipboard,
     PullRemote,

@@ -1,3 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["syncclipboard"]
+
+[profile.desktop]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

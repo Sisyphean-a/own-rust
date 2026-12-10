@@ -15,6 +15,6 @@
 
 - 全仓库：`cargo test --workspace`
 - `syncclipboard/`：`cargo test`、`cargo clippy --all-targets`、`cargo build --release --bins`
-- GUI：`cargo check --features gui --bin syncclipboard-gui`；发布构建使用 `cargo build --release --features gui --bin syncclipboard-gui`
+- GUI：`cargo check --no-default-features --features gui --bin syncclipboard-gui`；发布使用 `cargo build --profile desktop --no-default-features --features gui --bin syncclipboard-gui`。
 
 记忆页面只记录已验证的术语、稳定规则、架构边界和重要原因；任务过程、截图、生成产物和普通实现细节不进入这里。

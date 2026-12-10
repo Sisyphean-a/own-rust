@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use syncclipboard::client::clipboard::create_clipboard;
 use syncclipboard::client::config::{AppPaths, ClientConfig, ServerType, normalize_server_url};
 use syncclipboard::client::history::ClientHistoryStore;
+use syncclipboard::client::platform::{AutostartTarget, set_autostart};
 use syncclipboard::client::remote::RemoteClient;
 use syncclipboard::client::sync::{ConnectOptions, SyncEngine};
 use syncclipboard::core::model::{
@@ -40,8 +41,6 @@ enum Command {
     Sync,
     /// 查看服务端连接、能力和本地历史统计。
     Status,
-    /// 运行内置服务端。
-    Server,
     /// 修改或查看配置。
     Config {
         #[command(subcommand)]
@@ -83,13 +82,6 @@ enum ConfigKey {
     S3Region,
     S3Prefix,
     S3PathStyle,
-    BuiltinSwitch,
-    BuiltinPort,
-    BuiltinUsername,
-    BuiltinPassword,
-    BuiltinHttps,
-    BuiltinCertificatePath,
-    BuiltinCertificateKeyPath,
 }
 
 #[derive(Debug, Subcommand)]
@@ -203,7 +195,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Status => status(paths, config, no_proxy).await,
-        Command::Server => run_built_in_server(&paths, &config).await,
         Command::Config { action } => handle_config(&paths, &mut config, action),
         Command::History { action } => handle_history(&paths, config, no_proxy, action).await,
     }
@@ -234,32 +225,8 @@ async fn connect_engine(
 async fn run_daemon(paths: AppPaths, mut config: ClientConfig, no_proxy: bool) -> Result<()> {
     let _instance = syncclipboard::client::platform::acquire_instance()?
         .ok_or_else(|| anyhow::anyhow!("另一个 SyncClipboard 实例正在运行"))?;
-    let mut embedded = None;
-    if config.built_in_server.switch_on {
-        let server_config = built_in_server_config(&paths, &config)?;
-        embedded = Some(tokio::spawn(async move {
-            if let Err(error) = syncclipboard::server::run(server_config).await {
-                tracing::error!("内置服务端运行失败: {error:#}");
-            }
-        }));
-    }
-
-    let remote_configured = config.server.is_configured();
-    if !remote_configured {
-        if embedded.is_none() {
-            bail!(
-                "尚未配置服务端地址；请设置 server-address，或启用内置服务端（builtin-switch on）"
-            );
-        }
-        println!(
-            "内置服务端运行中（端口 {}），未配置远端服务端，仅提供局域网同步",
-            config.built_in_server.port
-        );
-        tokio::signal::ctrl_c().await.ok();
-        if let Some(handle) = embedded {
-            handle.abort();
-        }
-        return Ok(());
+    if !config.server.is_configured() {
+        bail!("尚未配置服务端地址；请设置 server-address");
     }
 
     config.server.server_address = normalize_server_url(&config.server.server_address)?;
@@ -269,11 +236,7 @@ async fn run_daemon(paths: AppPaths, mut config: ClientConfig, no_proxy: bool) -
         paths.root.display()
     );
     let mut engine = connect_engine(paths, config, no_proxy).await?;
-    let result = engine.run().await;
-    if let Some(handle) = embedded {
-        handle.abort();
-    }
-    result
+    engine.run().await
 }
 
 async fn status(paths: AppPaths, config: ClientConfig, no_proxy: bool) -> Result<()> {
@@ -320,23 +283,6 @@ async fn status(paths: AppPaths, config: ClientConfig, no_proxy: bool) -> Result
     Ok(())
 }
 
-async fn run_built_in_server(paths: &AppPaths, config: &ClientConfig) -> Result<()> {
-    let server_config = built_in_server_config(paths, config)?;
-    println!(
-        "内置服务端监听端口 {}，数据目录 {}",
-        server_config.port,
-        server_config.data_root().display()
-    );
-    syncclipboard::server::run(server_config).await
-}
-
-fn built_in_server_config(
-    paths: &AppPaths,
-    config: &ClientConfig,
-) -> Result<syncclipboard::server::config::ServerConfig> {
-    config.built_in_server.to_server_config(paths)
-}
-
 fn handle_config(paths: &AppPaths, config: &mut ClientConfig, action: ConfigAction) -> Result<()> {
     match action {
         ConfigAction::Path => {
@@ -348,9 +294,6 @@ fn handle_config(paths: &AppPaths, config: &mut ClientConfig, action: ConfigActi
             if !redacted.server.password.is_empty() {
                 redacted.server.password = "***".into();
             }
-            if !redacted.built_in_server.password.is_empty() {
-                redacted.built_in_server.password = "***".into();
-            }
             println!("{}", serde_json::to_string_pretty(&redacted)?);
             println!("# 配置文件: {}", paths.config_file.display());
             return Ok(());
@@ -359,9 +302,11 @@ fn handle_config(paths: &AppPaths, config: &mut ClientConfig, action: ConfigActi
     }
     config.validate()?;
     config.save(paths)?;
-    if let Err(error) =
-        syncclipboard::client::platform::set_autostart(config.sync.start_at_login, &paths.root)
-    {
+    if let Err(error) = set_autostart(
+        config.sync.start_at_login,
+        &paths.root,
+        AutostartTarget::Cli,
+    ) {
         eprintln!("更新开机启动失败: {error:#}");
     }
     println!("配置已保存: {}", paths.config_file.display());
@@ -407,23 +352,6 @@ fn apply_config(config: &mut ClientConfig, key: ConfigKey, value: &str) -> Resul
         ConfigKey::S3Region => config.server.s3_region = value.to_string(),
         ConfigKey::S3Prefix => config.server.s3_object_prefix = value.to_string(),
         ConfigKey::S3PathStyle => config.server.s3_force_path_style = parse_bool(value)?,
-        ConfigKey::BuiltinSwitch => config.built_in_server.switch_on = parse_bool(value)?,
-        ConfigKey::BuiltinPort => {
-            let port = value.parse::<u16>().context("端口必须是 1-65535")?;
-            if port == 0 {
-                bail!("端口不能为 0");
-            }
-            config.built_in_server.port = port;
-        }
-        ConfigKey::BuiltinUsername => config.built_in_server.user_name = value.to_string(),
-        ConfigKey::BuiltinPassword => config.built_in_server.password = value.to_string(),
-        ConfigKey::BuiltinHttps => config.built_in_server.enable_https = parse_bool(value)?,
-        ConfigKey::BuiltinCertificatePath => {
-            config.built_in_server.certificate_pem_path = value.to_string()
-        }
-        ConfigKey::BuiltinCertificateKeyPath => {
-            config.built_in_server.certificate_pem_key_path = value.to_string()
-        }
     }
     Ok(())
 }

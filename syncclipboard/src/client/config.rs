@@ -42,10 +42,6 @@ impl AppPaths {
             temp_dir,
         })
     }
-
-    pub fn built_in_server_content_root(&self) -> PathBuf {
-        self.root.clone()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -192,78 +188,11 @@ impl SyncPrefs {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct BuiltInServerConfig {
-    pub switch_on: bool,
-    pub port: u16,
-    pub user_name: String,
-    pub password: String,
-    pub max_history_count: u32,
-    pub history_retention_minutes: u32,
-    pub protect_tagged_records: bool,
-    pub protect_titled_records: bool,
-    pub enable_https: bool,
-    pub certificate_pem_path: String,
-    pub certificate_pem_key_path: String,
-}
-
-impl Default for BuiltInServerConfig {
-    fn default() -> Self {
-        Self {
-            switch_on: false,
-            port: 5033,
-            user_name: "admin".to_string(),
-            password: "admin".to_string(),
-            max_history_count: 1000,
-            history_retention_minutes: 0,
-            protect_tagged_records: true,
-            protect_titled_records: true,
-            enable_https: false,
-            certificate_pem_path: String::new(),
-            certificate_pem_key_path: String::new(),
-        }
-    }
-}
-
-impl BuiltInServerConfig {
-    pub fn to_server_config(
-        &self,
-        paths: &AppPaths,
-    ) -> Result<crate::server::config::ServerConfig> {
-        use crate::server::config::{ConfigOverrides, ServerConfig};
-        let mut config = ServerConfig::load(ConfigOverrides {
-            content_root: Some(paths.built_in_server_content_root()),
-            port: Some(self.port),
-            bind_address: Some("0.0.0.0".into()),
-            username: Some(self.user_name.clone()),
-            password: Some(self.password.clone()),
-            enable_https: Some(self.enable_https),
-            certificate_pem_path: if self.certificate_pem_path.trim().is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(&self.certificate_pem_path))
-            },
-            certificate_key_pem_path: if self.certificate_pem_key_path.trim().is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(&self.certificate_pem_key_path))
-            },
-        })?;
-        config.max_saved_history_count = self.max_history_count;
-        config.history_retention_minutes = self.history_retention_minutes;
-        config.protect_tagged_records = self.protect_tagged_records;
-        config.protect_titled_records = self.protect_titled_records;
-        Ok(config)
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClientConfig {
     pub server: ServerAccount,
     pub sync: SyncPrefs,
-    pub built_in_server: BuiltInServerConfig,
     pub file_filter: FileFilterConfig,
     pub text_filter: TextFilterConfig,
     pub clipboard_owner_filter: ClipboardOwnerFilterConfig,
@@ -310,19 +239,6 @@ impl ClientConfig {
         }
         if self.sync.interval_seconds == 0 {
             bail!("同步间隔必须大于 0 秒");
-        }
-        if self.built_in_server.switch_on && self.built_in_server.port == 0 {
-            bail!("内置服务端端口不能为 0");
-        }
-        if self.built_in_server.enable_https
-            && (self.built_in_server.certificate_pem_path.trim().is_empty()
-                || self
-                    .built_in_server
-                    .certificate_pem_key_path
-                    .trim()
-                    .is_empty())
-        {
-            bail!("内置服务端启用 HTTPS 时必须配置证书和私钥路径");
         }
         Ok(())
     }

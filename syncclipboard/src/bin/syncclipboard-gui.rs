@@ -2,6 +2,10 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[path = "syncclipboard-gui/windows_host.rs"]
+mod windows_host;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -18,17 +22,26 @@ use syncclipboard::client::desktop::{
     tray::{DesktopTray, TrayAction},
 };
 use syncclipboard::client::history::{ClientHistoryStore, LocalRecord};
+use syncclipboard::client::platform::{AutostartTarget, set_autostart};
 use syncclipboard::client::sync::EngineCommand;
 use syncclipboard::core::model::{
     HistoryQueryDto, HistoryRecordUpdateDto, ProfileType, ProfileTypeFilter,
 };
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum DesktopMode {
+    Show,
+    Background,
+    Viewer,
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut data_dir = None;
     let mut no_proxy = false;
     let mut smoke_test = false;
     #[cfg(windows)]
-    let mut viewer = false;
+    let mut mode = DesktopMode::Show;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -38,7 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--no-proxy") => no_proxy = true,
             Some("--smoke-test") => smoke_test = true,
             #[cfg(windows)]
-            Some("--agent-view") => viewer = true,
+            Some("--agent-view") => mode = DesktopMode::Viewer,
+            #[cfg(windows)]
+            Some("--background") => mode = DesktopMode::Background,
             _ => return Err("未知的桌面启动参数".into()),
         }
     }
@@ -48,18 +63,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     #[cfg(windows)]
-    if !viewer {
-        let exe = std::env::current_exe()?.with_file_name("syncclipboard-agent.exe");
-        let mut command = std::process::Command::new(exe);
-        command.arg("--show").arg("--data-dir").arg(&paths.root);
-        if no_proxy {
-            command.arg("--no-proxy");
-        }
-        if let Err(error) = command.spawn() {
+    if mode != DesktopMode::Viewer {
+        if let Err(error) = windows_host::run(paths, no_proxy, mode == DesktopMode::Show) {
             use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-            let text = windows::core::HSTRING::from(format!(
-                "无法启动桌面后台：{error}。请确认 syncclipboard-agent.exe 与 GUI 在同一目录。"
-            ));
+            let text = windows::core::HSTRING::from(format!("桌面后台运行失败：{error:#}"));
             unsafe {
                 MessageBoxW(None, &text, windows::core::w!("剪贴板同步"), MB_ICONERROR);
             }
@@ -196,7 +203,6 @@ enum Tab {
 enum SettingsPage {
     Remote,
     Sync,
-    Server,
 }
 
 struct GuiApp {
@@ -532,10 +538,7 @@ impl GuiApp {
             if let Some(error) = self.state.connection_error.as_deref() {
                 ui.add_space(8.0);
                 ui.colored_label(DANGER, error);
-            } else if !self.running()
-                && !self.config.server.is_configured()
-                && !self.state.builtin_running
-            {
+            } else if !self.running() && !self.config.server.is_configured() {
                 ui.add_space(8.0);
                 ui.colored_label(MUTED, "尚未配置远端。添加服务器后即可在设备间同步。");
             }
@@ -567,13 +570,7 @@ impl GuiApp {
                     {
                         self.send_command(EngineCommand::SyncNow);
                     }
-                } else if self.state.builtin_running {
-                    if ui.button("停止服务端").clicked() {
-                        self.stop_sync();
-                    }
-                } else if !self.config.server.is_configured()
-                    && !self.config.built_in_server.switch_on
-                {
+                } else if !self.config.server.is_configured() {
                     if ui.add(primary("配置远端")).clicked() {
                         self.settings_page = SettingsPage::Remote;
                         self.tab = Tab::Settings;
@@ -639,13 +636,12 @@ impl GuiApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.settings_page, SettingsPage::Remote, "远端连接");
             ui.selectable_value(&mut self.settings_page, SettingsPage::Sync, "同步偏好");
-            ui.selectable_value(&mut self.settings_page, SettingsPage::Server, "内置服务端");
         });
         ui.add_space(12.0);
         egui::Panel::bottom("settings_actions")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 12)))
             .show(ui, |ui| {
-                if let Some(feedback) = self.settings_feedback.as_ref().or(self.state.builtin_error.as_ref()) {
+                if let Some(feedback) = self.settings_feedback.as_ref() {
                     show_feedback(ui, feedback);
                     ui.add_space(8.0);
                 }
@@ -654,8 +650,8 @@ impl GuiApp {
                         self.config.sync.max_file_bytes = self.max_file_mb.saturating_mul(1024 * 1024);
                         let result = self.config.validate().and_then(|_| self.config.save(&self.paths));
                         self.settings_feedback = Some(match result {
-                            Ok(()) => match syncclipboard::client::platform::set_autostart(
-                                self.config.sync.start_at_login, &self.paths.root,
+                            Ok(()) => match set_autostart(
+                                self.config.sync.start_at_login, &self.paths.root, AutostartTarget::Desktop,
                             ) {
                                 Ok(()) => Feedback { text: "已保存配置。重新启动同步后生效。".into(), error: false },
                                 Err(error) => Feedback { text: format!("配置已保存，但开机启动设置失败：{error}。请检查系统权限后重试。"), error: true },
@@ -774,58 +770,6 @@ impl GuiApp {
                             &mut self.config.sync.notify_on_manual_upload,
                             "手动上传后显示通知",
                         );
-                    }
-                    SettingsPage::Server => {
-                        ui.checkbox(
-                            &mut self.config.built_in_server.switch_on,
-                            "启动同步时运行内置服务端",
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label("监听端口");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.built_in_server.port)
-                                    .range(1..=65535),
-                            );
-                        });
-                        form_text(
-                            ui,
-                            "服务端用户名",
-                            &mut self.config.built_in_server.user_name,
-                            false,
-                        );
-                        form_text(
-                            ui,
-                            "服务端密码",
-                            &mut self.config.built_in_server.password,
-                            !self.show_password,
-                        );
-                        ui.checkbox(&mut self.show_password, "显示密码");
-                        ui.horizontal(|ui| {
-                            ui.label("历史记录上限");
-                            ui.add(
-                                egui::DragValue::new(
-                                    &mut self.config.built_in_server.max_history_count,
-                                )
-                                .range(0..=1_000_000)
-                                .suffix(" 条"),
-                            );
-                        });
-                        ui.separator();
-                        ui.checkbox(&mut self.config.built_in_server.enable_https, "启用 HTTPS");
-                        if self.config.built_in_server.enable_https {
-                            form_text(
-                                ui,
-                                "证书路径（PEM）",
-                                &mut self.config.built_in_server.certificate_pem_path,
-                                false,
-                            );
-                            form_text(
-                                ui,
-                                "私钥路径（PEM）",
-                                &mut self.config.built_in_server.certificate_pem_key_path,
-                                false,
-                            );
-                        }
                     }
                 }
             });
@@ -1225,7 +1169,7 @@ fn server_type_label(kind: ServerType) -> &'static str {
 
 fn status_color(status: Connection) -> egui::Color32 {
     match status {
-        Connection::Ready | Connection::Realtime | Connection::BuiltIn => SUCCESS,
+        Connection::Ready | Connection::Realtime => SUCCESS,
         Connection::Connecting | Connection::Polling => WARNING,
         Connection::Failed => DANGER,
         Connection::Stopped => MUTED,

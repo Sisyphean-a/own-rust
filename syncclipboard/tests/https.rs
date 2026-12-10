@@ -78,7 +78,7 @@ impl Clipboard for EmptyClipboard {
 }
 
 #[tokio::test]
-async fn https_with_ignored_certificate_supports_api_and_signalr() {
+async fn self_signed_https_requires_opt_in_and_supports_signalr() {
     let server = start_tls_server().await;
     let temp = tempfile::tempdir().unwrap();
     let paths = AppPaths::resolve(Some(temp.path().join("appdata"))).unwrap();
@@ -86,6 +86,15 @@ async fn https_with_ignored_certificate_supports_api_and_signalr() {
     config.server.server_address = server.base.clone();
     config.server.user_name = "user".into();
     config.server.password = "pass".into();
+    let rejected = SyncEngine::connect(ConnectOptions {
+        paths: paths.clone(),
+        config: config.clone(),
+        clipboard: Arc::new(EmptyClipboard),
+        no_proxy: true,
+    })
+    .await;
+    assert!(rejected.is_err(), "默认不应接受自签名证书");
+
     config.sync.ignore_certificate_errors = true;
     let engine = SyncEngine::connect(ConnectOptions {
         paths,

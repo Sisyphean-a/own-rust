@@ -6,7 +6,6 @@
 - **Profile Hash**：内容的 SHA-256 大写十六进制标识。文本取 UTF-8 全文；文件与图片取 `{文件名}|{内容SHA-256大写}` 的 SHA-256；多文件组取排序后的条目描述串拼接哈希。
 - **Transfer Data**：大文本、图片、单文件和多文件组在服务端与历史中的二进制载荷；文本超过 10240 个 UTF-16 码元时改为附加文件。
 - **History Record**：带版本、时间戳、标签、标题、星标、置顶和删除标记的历史条目，版本冲突按时间窗口规则解决。
-- **Built-in Server**：客户端内嵌的 SyncClipboard 服务端；独立服务端与内嵌服务端共享同一实现。
 - **Capabilities**：服务端通过 `/api/capabilities` 声明 `historySync`、`historyTags`、`historyTitle`；旧服务端返回 404 时按 `/api/version` 回退。
 
 ## 稳定规则
@@ -19,7 +18,7 @@
 - 当前 profile 缓存只在设置 profile 或传输文件目录变更时失效；读取 `SyncClipboard.json` 缓存与官方行为一致。
 - `SyncClipboard.json` 磁盘格式使用官方默认序列化的 PascalCase，HTTP JSON 使用 camelCase；服务端必须能读回官方文件并写出官方可读文件。
 - 客户端把收到且未删除的 profile 视为当前剪贴板内容；本地元数据修改先落本地并标记待推送，由运行中的引擎或显式同步推送。
-- 独立服务端与内置服务端使用同一套路由和历史库实现；客户端的 CLI、GUI 共用同一同步引擎。
+- 客户端连接远端，不提供服务端；CLI、GUI 共用同一同步引擎。
 
 ## 不变条件
 

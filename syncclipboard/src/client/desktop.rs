@@ -28,7 +28,6 @@ pub enum Connection {
     Ready,
     Realtime,
     Polling,
-    BuiltIn,
     Failed,
 }
 
@@ -40,7 +39,6 @@ impl Connection {
             Self::Ready => "已连接",
             Self::Realtime => "实时连接正常",
             Self::Polling => "已切换至轮询",
-            Self::BuiltIn => "仅内置服务端",
             Self::Failed => "连接失败",
         }
     }
@@ -67,10 +65,8 @@ pub struct DesktopState {
     pub connection_error: Option<String>,
     pub active_server: Option<ActiveRemote>,
     pub running: bool,
-    pub builtin_running: bool,
     pub pending: bool,
     pub feedback: Option<Feedback>,
-    pub builtin_error: Option<Feedback>,
     pub transfers: VecDeque<(String, String, ProfileType)>,
     pub logs: VecDeque<String>,
     pub history_revision: u64,
@@ -103,7 +99,6 @@ pub enum DesktopAction {
 enum Message {
     Ready,
     Failed(&'static str, String),
-    BuiltInFailed(String),
     Event(EngineEvent),
 }
 
@@ -117,7 +112,6 @@ pub struct DesktopController {
     rx: mpsc::UnboundedReceiver<Message>,
     command_tx: Option<mpsc::Sender<EngineCommand>>,
     engine_task: Option<JoinHandle<()>>,
-    builtin_task: Option<JoinHandle<()>>,
 }
 
 impl DesktopController {
@@ -137,10 +131,9 @@ impl DesktopController {
                 .build()?,
             command_tx: None,
             engine_task: None,
-            builtin_task: None,
         };
         result.log(format!("数据目录：{}", result.paths.root.display()));
-        if config.sync.sync_switch_on || config.built_in_server.switch_on {
+        if config.sync.sync_switch_on {
             result.start(config);
         }
         Ok(result)
@@ -182,28 +175,7 @@ impl DesktopController {
             self.failed("无法启动同步，请检查设置或查看日志。", &error.to_string());
             return;
         }
-        if config.built_in_server.switch_on {
-            match config.built_in_server.to_server_config(&self.paths) {
-                Ok(server_config) => {
-                    let tx = self.tx.clone();
-                    self.builtin_task = Some(self.runtime.spawn(async move {
-                        if let Err(error) = crate::server::run(server_config).await {
-                            let _ = tx.send(Message::BuiltInFailed(format!("{error:#}")));
-                        }
-                    }));
-                    self.state.builtin_running = true;
-                    self.log(format!(
-                        "正在启动内置服务端，端口 {}",
-                        config.built_in_server.port
-                    ));
-                }
-                Err(error) => self.failed("内置服务端配置无效，请检查设置。", &error.to_string()),
-            }
-        }
         if !config.server.is_configured() {
-            if self.state.builtin_running {
-                self.state.status = Connection::BuiltIn;
-            }
             return;
         }
         let sync = &config.sync;
@@ -270,20 +242,15 @@ impl DesktopController {
         if let Some(task) = self.engine_task.take() {
             task.abort();
         }
-        if let Some(task) = self.builtin_task.take() {
-            task.abort();
-        }
         self.command_tx = None;
         // 换掉通道，上一轮连接的晚到事件不会覆盖当前状态。
         (self.tx, self.rx) = mpsc::unbounded_channel();
         self.pending = None;
         self.state.pending = false;
         self.state.running = false;
-        self.state.builtin_running = false;
         self.state.feedback = None;
         self.state.active_server = None;
         self.state.connection_error = None;
-        self.state.builtin_error = None;
         if self.state.status != Connection::Stopped {
             self.log("已停止同步");
         }
@@ -339,18 +306,6 @@ impl DesktopController {
                     self.state.history_revision += 1;
                 }
                 Message::Failed(summary, detail) => self.failed(summary, &detail),
-                Message::BuiltInFailed(detail) => {
-                    let summary = "内置服务端运行失败，请检查端口、证书设置或查看日志。";
-                    if self.state.running {
-                        self.log(format!("{summary} 诊断：{detail}"));
-                        self.state.builtin_error = Some(Feedback {
-                            text: summary.into(),
-                            error: true,
-                        });
-                    } else {
-                        self.failed(summary, &detail);
-                    }
-                }
                 Message::Event(event) => match event {
                     EngineEvent::Uploaded {
                         profile_id,
@@ -407,23 +362,7 @@ impl DesktopController {
             self.state.pending = false;
             self.pending = None;
             if self.state.status != Connection::Failed {
-                self.state.status = if self.state.builtin_running {
-                    Connection::BuiltIn
-                } else {
-                    Connection::Stopped
-                };
-            }
-            self.state.revision += 1;
-        }
-        if self
-            .builtin_task
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            self.builtin_task = None;
-            self.state.builtin_running = false;
-            if self.state.status == Connection::BuiltIn {
-                self.failed("内置服务端已退出，请检查设置后重新启动。", "后台任务已结束");
+                self.state.status = Connection::Stopped;
             }
             self.state.revision += 1;
         }

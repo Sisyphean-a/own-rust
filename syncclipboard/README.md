@@ -13,30 +13,29 @@ SyncClipboard 的 Rust 重写，作为 `own-rust` 单仓库中的一个独立项
 - **客户端**：剪贴板文本/图片读写（Windows、Linux、macOS），文件列表读写（Windows、Linux）；另支持 SignalR 订阅、轮询回退、本地历史库、历史元数据双向同步、一次性 push/pull/sync、后台 `run`。
 - **远端适配器**：官方 SyncClipboard 服务端（历史 + SignalR）、WebDAV 存储、S3 存储（AWS Signature V4 / MinIO 等 S3 兼容服务）。
 - **桌面 GUI**：中文深色界面，首页显示连接状态、手动同步和最近传输；设置、历史和运行日志单独查看。与 CLI 共用同一同步引擎，可选编译。
-- **内置服务端**：客户端可直接启用内置服务端，供局域网内其他 SyncClipboard 客户端连接。
-- **HTTPS**：服务端与内置服务端支持 PEM 证书/私钥；客户端支持忽略自签名证书（HTTP 与 SignalR 一致）。
+- **HTTPS**：独立服务端支持 PEM 证书/私钥；客户端支持忽略自签名证书（HTTP 与 SignalR 一致）。
 - **部署**：提供 Dockerfile 与 docker-compose。
 
 当前已包含系统托盘、开机启动、单实例和桌面通知；自动更新、全局快捷键/粘贴模拟和完整多语言界面尚未实现。
 
-Windows 上，`syncclipboard-agent.exe` 负责托盘和同步，关闭窗口只退出 GUI。点击托盘图标或选择「显示窗口」可重新打开；选择「退出程序」才会停止后台同步。运行时请将 `syncclipboard-gui.exe` 与 `syncclipboard-agent.exe` 放在同一目录。
+Windows 桌面版只需一个 `syncclipboard-gui.exe`。双击打开管理窗口；加 `--background` 时只启动托盘和同步。窗口打开时是由同一个 EXE 启动的独立进程；关窗不停止同步。可从托盘重新打开窗口，选择「退出程序」才会停止同步。
+
+从双 EXE 版本升级时，先从旧托盘退出应用，再替换 `syncclipboard-gui.exe`，旧的 `syncclipboard-agent.exe` 不再需要。如果之前启用了开机启动，在新版的「设置」重新保存一次配置，更新启动路径。
 
 ## 构建
 
 ```bash
 cd syncclipboard
 cargo build --release --bins
-# 可选：Windows 桌面版，生成 GUI 和托盘后台
-cargo build --release --features gui --bin syncclipboard-gui --bin syncclipboard-agent
-# Linux / macOS 仅需要 --bin syncclipboard-gui
+# 桌面版，按体积优化且不构建服务端
+cargo build --profile desktop --no-default-features --features gui --bin syncclipboard-gui
 ```
 
-产物：
+产物位于工作区的 `target/`：
 
-- `syncclipboard-server`：独立服务端。
-- `syncclipboard`：命令行客户端 / 后台同步进程。
-- `syncclipboard-gui`：桌面 GUI（启用 `gui` feature 时）。
-- `syncclipboard-agent`：Windows 托盘后台；可单独用 `--features desktop-agent --bin syncclipboard-agent` 构建，不引入图形库。
+- `release/syncclipboard-server`：独立服务端。
+- `release/syncclipboard`：命令行客户端 / 后台同步进程。
+- `desktop/syncclipboard-gui`：桌面版（Windows 为 `syncclipboard-gui.exe`）。
 
 ## 服务端
 
@@ -115,20 +114,9 @@ syncclipboard config set <KEY> <VALUE>
 | `use-proxy` | `on` 使用系统代理（回环地址自动直连） |
 | `start-at-login` | `on` 设置当前用户开机启动 |
 | `max-file-mb` | 单个 profile 大小上限（MB） |
-| `builtin-switch` / `builtin-port` | 内置服务端开关与端口 |
-| `builtin-username` / `builtin-password` | 内置服务端凭证 |
-| `builtin-https` | 内置服务端 HTTPS 开关 |
-| `builtin-certificate-path` / `builtin-certificate-key-path` | 内置服务端证书 |
 | `s3-bucket` / `s3-region` / `s3-prefix` / `s3-path-style` | S3 适配器配置；AccessKey/Secret 使用 `username`/`password` |
 
-启用内置服务端：
-
-```bash
-syncclipboard config set builtin-switch on
-syncclipboard run
-```
-
-只运行内置服务端（不配置远端）时，`run` 会持续提供局域网服务，直到 Ctrl+C。
+客户端需要已配置的远端，不再提供内置服务端；如需在本机提供服务，请使用独立的 [`syncclipboard-server`](#服务端)。
 
 Linux 上，文件同步使用 X11 或支持剪贴板 Data Control 的 Wayland 会话。文件管理器复制单个或多个文件后，接收端可在目标目录手动粘贴。建议保持 GUI 或 `syncclipboard run` 运行；一次性 `pull` / `sync` 退出后，剪贴板能否保留取决于桌面环境。
 
@@ -155,7 +143,6 @@ syncclipboard history sync
 <client-root>/data/history.db             本地历史库
 <client-root>/data/history/<Type>_<Hash>/ 本地 profile 数据
 <client-root>/temp/                       临时文件
-<client-root>/server/                     内置服务端数据（与官方布局一致）
 ```
 
 客户端配置与官方 .NET 客户端互不覆盖；服务端历史库与官方服务端兼容。

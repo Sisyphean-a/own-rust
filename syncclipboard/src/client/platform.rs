@@ -1,6 +1,6 @@
 //! 平台集成：单实例与开机启动。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -47,22 +47,34 @@ pub fn acquire_instance() -> Result<Option<InstanceGuard>> {
     }
 }
 
-/// 配置开机启动。Windows 使用当前用户的 Run 注册表项，Linux/macOS 使用
-/// 用户级 autostart/LaunchAgent。
-pub fn set_autostart(enabled: bool, data_dir: &Path) -> Result<()> {
-    let executable = autostart_executable()?;
-    let mut arguments = Vec::new();
-    if executable
-        .file_name()
-        .map(|name| {
-            let name = name.to_string_lossy();
-            !name.to_ascii_lowercase().contains("gui")
-                && !name.eq_ignore_ascii_case("syncclipboard-agent.exe")
-        })
-        .unwrap_or(true)
-    {
-        arguments.push("run".to_string());
-    }
+pub enum AutostartTarget {
+    Cli,
+    Desktop,
+}
+
+/// 注册当前用户的开机启动入口；Windows 桌面版仅启动托盘。
+pub fn set_autostart(enabled: bool, data_dir: &Path, target: AutostartTarget) -> Result<()> {
+    let current = std::env::current_exe().context("无法定位当前可执行文件")?;
+    let (executable, target) = match target {
+        AutostartTarget::Desktop => (current, AutostartTarget::Desktop),
+        AutostartTarget::Cli => {
+            let desktop = current.with_file_name(if cfg!(windows) {
+                "syncclipboard-gui.exe"
+            } else {
+                "syncclipboard-gui"
+            });
+            if desktop.is_file() {
+                (desktop, AutostartTarget::Desktop)
+            } else {
+                (current, AutostartTarget::Cli)
+            }
+        }
+    };
+    let mut arguments = match target {
+        AutostartTarget::Cli => vec!["run".to_string()],
+        AutostartTarget::Desktop if cfg!(windows) => vec!["--background".to_string()],
+        AutostartTarget::Desktop => Vec::new(),
+    };
     arguments.push("--data-dir".to_string());
     arguments.push(data_dir.to_string_lossy().to_string());
 
@@ -158,27 +170,4 @@ pub fn set_autostart(enabled: bool, data_dir: &Path) -> Result<()> {
         let _ = (enabled, data_dir, executable, arguments);
         bail!("当前平台未实现开机启动")
     }
-}
-
-fn autostart_executable() -> Result<PathBuf> {
-    let current = std::env::current_exe().context("无法定位当前可执行文件")?;
-    let gui_name = if cfg!(windows) {
-        "syncclipboard-gui.exe"
-    } else {
-        "syncclipboard-gui"
-    };
-    if let Some(parent) = current.parent() {
-        #[cfg(windows)]
-        {
-            let agent = parent.join("syncclipboard-agent.exe");
-            if agent.is_file() {
-                return Ok(agent);
-            }
-        }
-        let gui = parent.join(gui_name);
-        if gui.is_file() {
-            return Ok(gui);
-        }
-    }
-    Ok(current)
 }
