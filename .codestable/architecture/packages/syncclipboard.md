@@ -14,6 +14,13 @@
 - 官方兼容性依赖：`E:\otherGit\SyncClipboard` 是协议事实来源，但本包构建、测试和运行不得依赖该目录存在。
 - 客户端配置与运行期数据独立于官方 .NET 客户端；服务端 HTTP 契约、数据布局、SQLite 表结构和通知行为兼容官方。
 
+## 实现职责
+
+- [`core::profile`](../../../syncclipboard/src/core/profile.rs) 保留统一入口；本地内容校验、持久化路径和传输文件生命周期分别由内部模块负责，多文件组清单与 ZIP 处理归 `group`。
+- [`client::sync`](../../../syncclipboard/src/client/sync.rs) 编排剪贴板上传、拉取、远端事件与历史同步；底层请求和存储适配留在 `client::api`、`client::remote`，数据落库和合并留在 `client::history`。
+- [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。
+- [`syncclipboard-gui.rs`](../../../syncclipboard/src/bin/syncclipboard-gui.rs) 只负责启动组装。`syncclipboard-gui/app` 组合设置、历史页面和桌面会话；页面各自持有编辑状态，桌面会话收发后台动作和状态，不另立同步流程。
+
 ## 依赖方向
 
 `server` 与 `client` 依赖 `core`，互不依赖。发布桌面版时关闭默认 `server` feature，避免构建服务端。平台剪贴板代码由 `client::clipboard` 抽象隔离。
