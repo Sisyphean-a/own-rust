@@ -100,12 +100,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         Box::new(move |cc| {
+            #[cfg(windows)]
+            install_native_titlebar(cc);
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn install_native_titlebar(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    if unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some((&mut contrast as *mut HIGHCONTRASTW).cast()),
+            Default::default(),
+        )
+    }
+    .is_ok()
+        && contrast.dwFlags.contains(HCF_HIGHCONTRASTON)
+    {
+        return;
+    }
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    let colorref = |color: egui::Color32| u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+    // eframe 此时尚未显示窗口。背景与文字一起设定，避免首帧使用不同主题的颜色。
+    for (attribute, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+        (DWMWA_CAPTION_COLOR, colorref(PANEL)),
+        (DWMWA_TEXT_COLOR, colorref(TEXT)),
+    ] {
+        // 较旧的 Windows 不支持自定义标题栏颜色，仍可使用系统标题栏。
+        if let Err(error) = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                (&value as *const u32).cast(),
+                std::mem::size_of_val(&value) as u32,
+            )
+        } {
+            tracing::debug!("系统拒绝标题栏属性 {}：{error}", attribute.0);
+        }
+    }
 }
 
 #[cfg(windows)]

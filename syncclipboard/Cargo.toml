@@ -30,7 +30,7 @@ path = "src/bin/syncclipboard-agent.rs"
 required-features = ["desktop-agent"]
 
 [features]
-gui = ["dep:eframe", "desktop-agent"]
+gui = ["dep:eframe", "dep:raw-window-handle", "desktop-agent"]
 desktop-agent = ["dep:tray-icon"]
 
 [dependencies]
@@ -77,13 +77,16 @@ fs2 = "0.4"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_Security",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
