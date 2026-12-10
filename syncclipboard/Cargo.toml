@@ -39,7 +39,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
-eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
 tray-icon = { version = "0.28", optional = true }
 futures-util = "0.3"
 hex = "0.4"

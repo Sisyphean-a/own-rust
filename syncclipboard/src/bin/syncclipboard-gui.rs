@@ -7,9 +7,11 @@
 mod windows_host;
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use syncclipboard::client::api::ClientApiError;
 use syncclipboard::client::config::{AppPaths, ClientConfig, ServerType};
 #[cfg(windows)]
 use syncclipboard::client::desktop::ViewerUpdate;
@@ -23,6 +25,7 @@ use syncclipboard::client::desktop::{
 };
 use syncclipboard::client::history::{ClientHistoryStore, LocalRecord};
 use syncclipboard::client::platform::{AutostartTarget, set_autostart};
+use syncclipboard::client::remote::RemoteClient;
 use syncclipboard::client::sync::EngineCommand;
 use syncclipboard::core::model::{
     HistoryQueryDto, HistoryRecordUpdateDto, ProfileType, ProfileTypeFilter,
@@ -86,12 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let config = ClientConfig::load(&paths)?;
-    let app = GuiApp::new(
-        paths,
-        config,
-        #[cfg(not(windows))]
-        no_proxy,
-    )?;
+    let app = GuiApp::new(paths, config, no_proxy)?;
     eframe::run_native(
         "SyncClipboard",
         eframe::NativeOptions {
@@ -224,6 +222,8 @@ struct GuiApp {
     connecting_since: Option<Instant>,
     pending_since: Option<Instant>,
     settings_feedback: Option<Feedback>,
+    settings_task: Option<(&'static str, mpsc::Receiver<Feedback>)>,
+    no_proxy: bool,
     history: Option<ClientHistoryStore>,
     records: Vec<LocalRecord>,
     filter_page: i32,
@@ -244,11 +244,7 @@ struct GuiApp {
 }
 
 impl GuiApp {
-    fn new(
-        paths: AppPaths,
-        config: ClientConfig,
-        #[cfg(not(windows))] no_proxy: bool,
-    ) -> anyhow::Result<Self> {
+    fn new(paths: AppPaths, config: ClientConfig, no_proxy: bool) -> anyhow::Result<Self> {
         let max_file_mb = (config.sync.max_file_bytes / (1024 * 1024)).max(1);
         #[cfg(not(windows))]
         let controller = DesktopController::new(paths.clone(), no_proxy)?;
@@ -275,6 +271,8 @@ impl GuiApp {
             connecting_since: None,
             pending_since: None,
             settings_feedback: None,
+            settings_task: None,
+            no_proxy,
             history: None,
             records: Vec::new(),
             filter_page: 1,
@@ -575,7 +573,10 @@ impl GuiApp {
                         self.settings_page = SettingsPage::Remote;
                         self.tab = Tab::Settings;
                     }
-                } else if ui.add(primary("启动同步")).clicked() {
+                } else if ui
+                    .add_enabled(self.settings_task.is_none(), primary("启动同步"))
+                    .clicked()
+                {
                     self.start_sync();
                 }
 
@@ -630,6 +631,29 @@ impl GuiApp {
         }
     }
 
+    fn run_settings_task(
+        &mut self,
+        ctx: &egui::Context,
+        label: &'static str,
+        work: impl FnOnce() -> Feedback + Send + 'static,
+    ) {
+        self.settings_feedback = None;
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        match std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(work());
+            repaint.request_repaint();
+        }) {
+            Ok(_) => self.settings_task = Some((label, rx)),
+            Err(error) => {
+                self.settings_feedback = Some(Feedback {
+                    text: format!("无法启动设置任务：{error}"),
+                    error: true,
+                });
+            }
+        }
+    }
+
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "设置");
         ui.add_space(12.0);
@@ -641,38 +665,83 @@ impl GuiApp {
         egui::Panel::bottom("settings_actions")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 12)))
             .show(ui, |ui| {
-                if let Some(feedback) = self.settings_feedback.as_ref() {
+                if let Some((label, _)) = &self.settings_task {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(*label);
+                    });
+                    ui.add_space(8.0);
+                } else if let Some(feedback) = self.settings_feedback.as_ref() {
                     show_feedback(ui, feedback);
                     ui.add_space(8.0);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(primary("保存配置")).clicked() {
-                        self.config.sync.max_file_bytes = self.max_file_mb.saturating_mul(1024 * 1024);
-                        let result = self.config.validate().and_then(|_| self.config.save(&self.paths));
-                        self.settings_feedback = Some(match result {
-                            Ok(()) => match set_autostart(
-                                self.config.sync.start_at_login, &self.paths.root, AutostartTarget::Desktop,
-                            ) {
-                                Ok(()) => Feedback { text: "已保存配置。重新启动同步后生效。".into(), error: false },
-                                Err(error) => Feedback { text: format!("配置已保存，但开机启动设置失败：{error}。请检查系统权限后重试。"), error: true },
-                            },
-                            Err(error) => Feedback { text: format!("无法保存配置：{error}。请检查设置后重试。"), error: true },
+                    let idle = self.settings_task.is_none();
+                    if ui.add_enabled(idle, primary("保存配置")).clicked() {
+                        self.config.sync.max_file_bytes =
+                            self.max_file_mb.saturating_mul(1024 * 1024);
+                        let (config, paths) = (self.config.clone(), self.paths.clone());
+                        self.run_settings_task(ui.ctx(), "正在保存配置…", move || {
+                            save_settings(config, paths)
                         });
                     }
-                    if ui.button("重新读取配置").on_hover_text("放弃尚未保存的修改").clicked() {
+                    if self.settings_page == SettingsPage::Remote
+                        && ui
+                            .add_enabled(idle, egui::Button::new("测试连接"))
+                            .on_hover_text("使用当前填写的配置，不保存或启动同步")
+                            .clicked()
+                    {
+                        let (config, no_proxy) = (self.config.clone(), self.no_proxy);
+                        self.run_settings_task(ui.ctx(), "正在测试连接…", move || {
+                            match test_remote_connection(&config, no_proxy) {
+                                Ok(()) => Feedback {
+                                    text: "连接测试通过。未保存配置，也未启动同步。".into(),
+                                    error: false,
+                                },
+                                Err(error) => Feedback {
+                                    text: format!("连接测试失败：{error}"),
+                                    error: true,
+                                },
+                            }
+                        });
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("重新读取配置"))
+                        .on_hover_text("放弃尚未保存的修改")
+                        .clicked()
+                    {
                         self.settings_feedback = Some(match ClientConfig::load(&self.paths) {
                             Ok(config) => {
-                                self.max_file_mb = (config.sync.max_file_bytes / (1024 * 1024)).max(1);
+                                self.max_file_mb =
+                                    (config.sync.max_file_bytes / (1024 * 1024)).max(1);
                                 self.config = config;
-                                Feedback { text: "已重新读取配置".into(), error: false }
+                                Feedback {
+                                    text: "已重新读取配置".into(),
+                                    error: false,
+                                }
                             }
-                            Err(error) => Feedback { text: format!("无法读取配置：{error}。请检查数据目录。"), error: true },
+                            Err(error) => Feedback {
+                                text: format!("无法读取配置：{error}。请检查数据目录。"),
+                                error: true,
+                            },
                         });
                     }
                     if ui.button("打开数据目录").clicked() {
-                        let command = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                        if let Err(error) = std::process::Command::new(command).arg(&self.paths.root).spawn() {
-                            self.settings_feedback = Some(Feedback { text: format!("无法打开数据目录：{error}"), error: true });
+                        let command = if cfg!(windows) {
+                            "explorer"
+                        } else if cfg!(target_os = "macos") {
+                            "open"
+                        } else {
+                            "xdg-open"
+                        };
+                        if let Err(error) = std::process::Command::new(command)
+                            .arg(&self.paths.root)
+                            .spawn()
+                        {
+                            self.settings_feedback = Some(Feedback {
+                                text: format!("无法打开数据目录：{error}"),
+                                error: true,
+                            });
                         }
                     }
                 });
@@ -681,6 +750,9 @@ impl GuiApp {
         egui::ScrollArea::vertical()
             .id_salt(self.settings_page as u8)
             .show(ui, |ui| {
+                if self.settings_task.is_some() {
+                    ui.disable();
+                }
                 ui.set_max_width(580.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 match self.settings_page {
@@ -1142,6 +1214,60 @@ fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
+fn save_settings(config: ClientConfig, paths: AppPaths) -> Feedback {
+    if let Err(error) = config.validate().and_then(|_| config.save(&paths)) {
+        return Feedback {
+            text: format!("无法保存配置：{error}。请检查设置后重试。"),
+            error: true,
+        };
+    }
+    match set_autostart(
+        config.sync.start_at_login,
+        &paths.root,
+        AutostartTarget::Desktop,
+    ) {
+        Ok(()) => Feedback {
+            text: "已保存配置。重新启动同步后生效。".into(),
+            error: false,
+        },
+        Err(error) => Feedback {
+            text: format!("配置已保存，但开机启动设置失败：{error}。请检查系统权限后重试。"),
+            error: true,
+        },
+    }
+}
+
+fn test_remote_connection(config: &ClientConfig, no_proxy: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(config.server.is_configured(), "请先填写服务端地址");
+    config.validate()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let client = RemoteClient::new(
+            &config.server,
+            no_proxy || !config.sync.use_system_proxy,
+            config.sync.timeout_seconds,
+            config.sync.ignore_certificate_errors,
+        )
+        .await?;
+        client.test_connection().await.map_err(|error| match error {
+            ClientApiError::Http { status: 401, .. } => {
+                anyhow::anyhow!("认证失败（HTTP 401），请检查账号和密码")
+            }
+            ClientApiError::Http { status: 403, .. } => {
+                anyhow::anyhow!("访问被拒绝（HTTP 403），请检查凭证和访问权限")
+            }
+            ClientApiError::Http { status, .. } => {
+                anyhow::anyhow!("服务端返回 HTTP {status}，请检查地址和服务端类型")
+            }
+            ClientApiError::Network(error) if error.is_timeout() => anyhow::anyhow!("请求超时"),
+            ClientApiError::Network(error) => anyhow::anyhow!("{}", error.without_url()),
+            error => anyhow::Error::new(error),
+        })
+    })
+}
+
 fn form_text(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
     let label = ui.label(egui::RichText::new(label).color(MUTED));
     ui.add(
@@ -1337,6 +1463,20 @@ impl eframe::App for GuiApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
+        if let Some((_, result)) = &self.settings_task {
+            let feedback = match result.try_recv() {
+                Ok(feedback) => Some(feedback),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Feedback {
+                    text: "设置任务异常结束。".into(),
+                    error: true,
+                }),
+            };
+            if let Some(feedback) = feedback {
+                self.settings_task = None;
+                self.settings_feedback = Some(feedback);
+            }
+        }
         #[cfg(windows)]
         loop {
             match self.updates.try_recv() {
@@ -1387,5 +1527,48 @@ impl eframe::App for GuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod connection_tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::{HeaderMap, Method, StatusCode, header};
+    use axum::routing::any;
+
+    #[tokio::test]
+    async fn connection_test_checks_current_credentials_without_writing_to_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ClientConfig::default();
+        config.server.server_address = format!("http://{}", listener.local_addr().unwrap());
+        config.server.user_name = "user".into();
+        config.server.password = "wrong".into();
+        let app = Router::new().route(
+            "/",
+            any(|method: Method, headers: HeaderMap| async move {
+                if method.as_str() != "PROPFIND" {
+                    return StatusCode::METHOD_NOT_ALLOWED;
+                }
+                if headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    != Some("Basic dXNlcjpwYXNz")
+                {
+                    return StatusCode::UNAUTHORIZED;
+                }
+                StatusCode::MULTI_STATUS
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let error = test_remote_connection(&config, true).unwrap_err();
+            assert!(error.to_string().contains("401"));
+            config.server.password = "pass".into();
+            test_remote_connection(&config, true).unwrap();
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 }

@@ -27,7 +27,7 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
     let mut controller = DesktopController::new(paths, no_proxy)?;
     let mut viewer = None;
     if show {
-        open_viewer(&mut viewer, &mut controller, &exe, &root);
+        open_viewer(&mut viewer, &mut controller, &exe, &root, no_proxy);
     }
 
     // Windows 线程负责托盘消息；匿名管道的阻塞读写都在子进程专属线程里。
@@ -70,7 +70,9 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
             match action {
                 TrayAction::Start => controller.handle(DesktopAction::Start),
                 TrayAction::Stop => controller.handle(DesktopAction::Stop),
-                TrayAction::Show => open_viewer(&mut viewer, &mut controller, &exe, &root),
+                TrayAction::Show => {
+                    open_viewer(&mut viewer, &mut controller, &exe, &root, no_proxy)
+                }
                 TrayAction::Exit => break 'messages Ok(()),
             }
         }
@@ -87,12 +89,13 @@ fn open_viewer(
     controller: &mut DesktopController,
     exe: &Path,
     root: &Path,
+    no_proxy: bool,
 ) {
     if let Some(window) = viewer {
         window.focus = true;
         return;
     }
-    match Viewer::spawn(exe, root) {
+    match Viewer::spawn(exe, root, no_proxy) {
         Ok(window) => *viewer = Some(window),
         Err(error) => {
             controller.handle(DesktopAction::Log(format!("无法打开图形窗口：{error:#}")));
@@ -114,11 +117,13 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn spawn(exe: &Path, root: &Path) -> anyhow::Result<Self> {
-        let mut child = Command::new(exe)
-            .arg("--agent-view")
-            .arg("--data-dir")
-            .arg(root)
+    fn spawn(exe: &Path, root: &Path, no_proxy: bool) -> anyhow::Result<Self> {
+        let mut command = Command::new(exe);
+        command.arg("--agent-view").arg("--data-dir").arg(root);
+        if no_proxy {
+            command.arg("--no-proxy");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
