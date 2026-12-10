@@ -36,7 +36,7 @@ impl SyncEngine {
         for attempt in 0..2 {
             let content = content.clone();
             let clipboard = clipboard.clone();
-            match tokio::task::spawn_blocking(move || clipboard.write(&content)).await {
+            match tokio::task::spawn_blocking(move || clipboard.write_synced(&content)).await {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(error)) => last_error = Some(error),
                 Err(error) => last_error = Some(error.into()),
@@ -48,10 +48,16 @@ impl SyncEngine {
         Err(last_error.unwrap_or_else(|| anyhow!("写入剪贴板失败")))
     }
 
-    pub(super) fn read_clipboard(&self) -> Result<ClipboardContent> {
-        self.clipboard
-            .read_content()
-            .map_err(|error| anyhow!(error))
+    pub(super) fn read_clipboard_for_upload(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<ClipboardContent>> {
+        if self.clipboard.is_local_history_replay()? {
+            return Ok(None);
+        }
+        let content = self.clipboard.read_content()?;
+        // 标记和内容必须属于同一次剪贴板写入；变化后留给下一轮采样。
+        Ok((self.clipboard.sequence() == sequence).then_some(content))
     }
 
     pub(super) fn clipboard_filter_reason(&self, content: &ClipboardContent) -> Option<String> {

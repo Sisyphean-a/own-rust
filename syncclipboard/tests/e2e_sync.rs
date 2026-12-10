@@ -21,6 +21,7 @@ struct FakeClipboard {
     snapshot: Mutex<ClipboardSnapshot>,
     sequence: AtomicU64,
     read_fails: AtomicBool,
+    local_history_replay: AtomicBool,
 }
 
 impl FakeClipboard {
@@ -29,6 +30,7 @@ impl FakeClipboard {
             snapshot: Mutex::new(snapshot),
             sequence: AtomicU64::new(1),
             read_fails: AtomicBool::new(false),
+            local_history_replay: AtomicBool::new(false),
         })
     }
 
@@ -76,6 +78,10 @@ impl Clipboard for FakeClipboard {
         };
         self.set(snapshot);
         Ok(())
+    }
+
+    fn is_local_history_replay(&self) -> Result<bool> {
+        Ok(self.local_history_replay.load(Ordering::SeqCst))
     }
 
     fn sequence(&self) -> u64 {
@@ -166,6 +172,41 @@ async fn current_clipboard_sync_does_not_import_unrelated_history() {
     receiver.engine.push_clipboard(true).await.unwrap().unwrap();
     assert!(sender.engine.pull_remote(false).await.unwrap());
     assert_eq!(sender.clipboard.snapshot(), reply);
+}
+
+#[tokio::test]
+async fn local_history_replay_never_uploads_even_on_manual_push() {
+    let server = common::start_server().await;
+    let mut sender = peer(&server, ClipboardSnapshot::Text("已同步内容".into())).await;
+    let first = sender.engine.push_clipboard(true).await.unwrap().unwrap();
+
+    sender
+        .clipboard
+        .set(ClipboardSnapshot::Text("仅本地历史回贴".into()));
+    sender
+        .clipboard
+        .local_history_replay
+        .store(true, Ordering::SeqCst);
+    assert_eq!(sender.engine.push_clipboard(true).await.unwrap(), None);
+    assert_eq!(sender.history.all().unwrap().len(), 1);
+    let mut receiver = peer(&server, ClipboardSnapshot::Empty).await;
+    assert!(receiver.engine.pull_remote(true).await.unwrap());
+    assert_eq!(
+        receiver.clipboard.snapshot(),
+        ClipboardSnapshot::Text("已同步内容".into())
+    );
+
+    sender
+        .clipboard
+        .local_history_replay
+        .store(false, Ordering::SeqCst);
+    sender
+        .clipboard
+        .set(ClipboardSnapshot::Text("随后正常复制".into()));
+    assert_ne!(
+        sender.engine.push_clipboard(true).await.unwrap().unwrap(),
+        first
+    );
 }
 
 #[tokio::test]

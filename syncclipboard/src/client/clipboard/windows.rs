@@ -5,12 +5,13 @@ use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
+use windows::core::{PCWSTR, w};
 
 use super::{ClipboardSnapshot, ClipboardWrite};
 
@@ -24,19 +25,21 @@ pub(super) fn read() -> Result<ClipboardSnapshot> {
     }
 
     let mut clipboard = arboard::Clipboard::new().context("无法打开系统剪贴板")?;
-    let text = clipboard.get_text().ok();
-    if let Some(text) = text {
-        return Ok(ClipboardSnapshot::Text(text));
+    match clipboard.get_text() {
+        Ok(text) => return Ok(ClipboardSnapshot::Text(text)),
+        Err(error @ arboard::Error::ClipboardOccupied) => return Err(error.into()),
+        Err(_) => (),
     }
-    if let Ok(image) = clipboard.get_image()
-        && image.width > 0
-        && image.height > 0
-    {
-        return Ok(ClipboardSnapshot::Image {
-            rgba: image.bytes.into_owned(),
-            width: image.width,
-            height: image.height,
-        });
+    match clipboard.get_image() {
+        Ok(image) if image.width > 0 && image.height > 0 => {
+            return Ok(ClipboardSnapshot::Image {
+                rgba: image.bytes.into_owned(),
+                width: image.width,
+                height: image.height,
+            });
+        }
+        Err(error @ arboard::Error::ClipboardOccupied) => return Err(error.into()),
+        _ => (),
     }
     Ok(ClipboardSnapshot::Empty)
 }
@@ -68,6 +71,150 @@ pub(super) fn write(content: &ClipboardWrite) -> Result<()> {
         ClipboardWrite::Files(files) => write_files(files),
         ClipboardWrite::Empty => Ok(()),
     }
+}
+
+const SYNC_FORMAT: PCWSTR = w!("SyncClipboard.RemoteWrite");
+const REPLAY_FORMAT: PCWSTR = w!("SyncClipboard.LocalHistoryReplay");
+
+pub(super) fn write_synced(content: &ClipboardWrite) -> Result<()> {
+    write_tagged(content, SYNC_FORMAT, false)
+}
+
+pub(super) fn is_local_history_replay() -> Result<bool> {
+    has_format(REPLAY_FORMAT)
+}
+
+#[cfg(feature = "gui")]
+pub fn write_local_history_replay(content: &ClipboardWrite) -> Result<()> {
+    write_tagged(content, REPLAY_FORMAT, true)
+}
+
+#[cfg(feature = "gui")]
+pub fn read_for_local_history() -> Result<ClipboardSnapshot> {
+    if is_local_history_replay()?
+        || has_format(SYNC_FORMAT)?
+        || has_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?
+        || windows_history_excluded()?
+        || read_move_effect()?
+    {
+        return Ok(ClipboardSnapshot::Empty);
+    }
+    read()
+}
+
+fn registered_format(name: PCWSTR) -> Result<u32> {
+    match unsafe { RegisterClipboardFormatW(name) } {
+        0 => Err(windows::core::Error::from_thread().into()),
+        format => Ok(format),
+    }
+}
+
+fn has_format(name: PCWSTR) -> Result<bool> {
+    let format = registered_format(name)?;
+    Ok(unsafe { IsClipboardFormatAvailable(format) }.is_ok())
+}
+
+#[cfg(feature = "gui")]
+fn windows_history_excluded() -> Result<bool> {
+    Ok(clipboard_dword(w!("CanIncludeInClipboardHistory"))? == Some(0))
+}
+
+fn clipboard_dword(name: PCWSTR) -> Result<Option<u32>> {
+    use windows::Win32::System::Memory::GlobalSize;
+
+    let format = registered_format(name)?;
+    if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return Ok(None);
+    }
+    let _open = ClipboardLock::open()?;
+    unsafe {
+        let handle = HGLOBAL(GetClipboardData(format)?.0);
+        anyhow::ensure!(
+            GlobalSize(handle) >= size_of::<u32>(),
+            "剪贴板标记的数据长度无效"
+        );
+        let pointer = GlobalLock(handle).cast::<u32>();
+        if pointer.is_null() {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        let value = pointer.read_unaligned();
+        let _ = GlobalUnlock(handle);
+        Ok(Some(value))
+    }
+}
+
+fn write_tagged(
+    content: &ClipboardWrite,
+    origin: PCWSTR,
+    exclude_from_monitors: bool,
+) -> Result<()> {
+    let marker = registered_format(origin)?;
+    // 标记和载荷必须在同一次 OpenClipboard 中提交，避免并发观察者读到无标记的载荷。
+    let mut formats: Vec<(u32, Vec<u8>)> = vec![(marker, vec![1])];
+    if exclude_from_monitors {
+        formats.push((
+            registered_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
+            0u32.to_le_bytes().to_vec(),
+        ));
+    }
+    match content {
+        ClipboardWrite::Text(text) => formats.push((
+            13, // CF_UNICODETEXT
+            text.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        )),
+        ClipboardWrite::ImagePng(bytes) => {
+            let image = image::load_from_memory(bytes)
+                .context("无法解码剪贴板图片")?
+                .into_rgba8();
+            let png = if image::guess_format(bytes)? == image::ImageFormat::Png {
+                bytes.clone()
+            } else {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image.write_to(&mut png, image::ImageFormat::Png)?;
+                png.into_inner()
+            };
+            formats.push((registered_format(w!("PNG"))?, png));
+            formats.push((17, dib_v5(image)?)); // CF_DIBV5
+        }
+        ClipboardWrite::Files(files) if !files.is_empty() => {
+            formats.push((CF_HDROP_FORMAT, build_dropfiles_payload(files)));
+        }
+        _ => return Ok(()),
+    }
+    replace_clipboard(&formats)
+}
+
+fn dib_v5(image: image::RgbaImage) -> Result<Vec<u8>> {
+    // 顶向下的 BGRA，保留透明通道；PNG 与 DIB 分别覆盖现代与原生 Windows 目标。
+    let width = i32::try_from(image.width())?;
+    let height = i32::try_from(image.height())?;
+    let pixels = image.into_raw();
+    let size = u32::try_from(pixels.len())?;
+    let mut dib = vec![0; 124];
+    for (offset, value) in [
+        (0, 124),
+        (4, width as u32),
+        (8, (-height) as u32),
+        (12, 1 | (32 << 16)),
+        (16, 3),
+        (20, size),
+        (40, 0x00ff0000),
+        (44, 0x0000ff00),
+        (48, 0x000000ff),
+        (52, 0xff000000),
+        (56, 0x73524742),
+        (108, 4),
+    ] {
+        dib[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    dib.reserve(pixels.len());
+    for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
+        dib.extend_from_slice(&[b, g, r, a]);
+    }
+    Ok(dib)
 }
 
 pub(super) fn sequence() -> u64 {
@@ -184,28 +331,7 @@ fn read_owner() -> Result<Option<crate::core::owner_filter::WindowInfo>> {
 }
 
 fn read_move_effect() -> Result<bool> {
-    use windows::Win32::System::DataExchange::{GetClipboardData, RegisterClipboardFormatW};
-    use windows::core::w;
-    unsafe {
-        let format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        if format == 0 || IsClipboardFormatAvailable(format).is_err() {
-            return Ok(false);
-        }
-        OpenClipboard(None)?;
-        let result = (|| -> Result<bool> {
-            let handle = GetClipboardData(format)?;
-            let hglobal = HGLOBAL(handle.0);
-            let pointer = GlobalLock(hglobal) as *const u32;
-            if pointer.is_null() {
-                return Ok(false);
-            }
-            let effect = pointer.read_unaligned();
-            let _ = GlobalUnlock(hglobal);
-            Ok(effect & 2 != 0)
-        })();
-        let _ = CloseClipboard();
-        result
-    }
+    Ok(clipboard_dword(w!("Preferred DropEffect"))?.is_some_and(|effect| effect & 2 != 0))
 }
 
 fn build_dropfiles_payload(files: &[PathBuf]) -> Vec<u8> {
@@ -244,29 +370,86 @@ fn write_files(files: &[PathBuf]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let payload = build_dropfiles_payload(files);
-    unsafe {
-        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len())?;
-        let pointer = GlobalLock(hglobal) as *mut u8;
-        if pointer.is_null() {
-            bail!("无法分配剪贴板文件内存");
-        }
-        ptr::copy_nonoverlapping(payload.as_ptr(), pointer, payload.len());
-        let _ = GlobalUnlock(hglobal);
+    replace_clipboard(&[(CF_HDROP_FORMAT, build_dropfiles_payload(files))])
+}
 
-        OpenClipboard(None).context("无法打开剪贴板")?;
-        let result = (|| -> Result<()> {
-            EmptyClipboard().context("无法清空剪贴板")?;
-            SetClipboardData(CF_HDROP_FORMAT, Some(HANDLE(hglobal.0)))
-                .context("写入剪贴板文件失败")?;
-            Ok(())
-        })();
-        let _ = CloseClipboard();
-        if result.is_err() {
-            let _ = GlobalFree(Some(hglobal));
-        }
-        result
+struct ClipboardLock;
+
+impl ClipboardLock {
+    fn open() -> Result<Self> {
+        unsafe { OpenClipboard(None) }.context("无法打开剪贴板")?;
+        Ok(Self)
     }
+}
+
+impl Drop for ClipboardLock {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct ClipboardMemory(Option<HGLOBAL>);
+
+impl ClipboardMemory {
+    fn new(payload: &[u8]) -> Result<Self> {
+        unsafe {
+            let allocation = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len())?;
+            let memory = Self(Some(allocation));
+            let pointer = GlobalLock(allocation).cast::<u8>();
+            if pointer.is_null() {
+                bail!("无法锁定剪贴板内存");
+            }
+            ptr::copy_nonoverlapping(payload.as_ptr(), pointer, payload.len());
+            let _ = GlobalUnlock(allocation);
+            Ok(memory)
+        }
+    }
+}
+
+impl Drop for ClipboardMemory {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            let _ = unsafe { GlobalFree(Some(handle)) };
+        }
+    }
+}
+
+fn replace_clipboard(formats: &[(u32, Vec<u8>)]) -> Result<()> {
+    let allocations = formats
+        .iter()
+        .map(|(_, bytes)| ClipboardMemory::new(bytes))
+        .collect::<Result<Vec<_>>>()?;
+    let _open = ClipboardLock::open()?;
+    unsafe { EmptyClipboard() }.context("无法清空剪贴板")?;
+    for ((format, _), mut memory) in formats.iter().zip(allocations) {
+        unsafe { SetClipboardData(*format, memory.0.map(|h| HANDLE(h.0))) }
+            .context("写入剪贴板格式失败")?;
+        memory.0 = None;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn native_image_payload_retains_row_order_and_alpha() -> Result<()> {
+    let rgba = image::RgbaImage::from_raw(
+        2,
+        2,
+        vec![
+            250, 90, 10, 40, 10, 70, 80, 255, 30, 120, 90, 150, 200, 190, 40, 0,
+        ],
+    )
+    .unwrap();
+    let dib = dib_v5(rgba.clone())?;
+    // BMP 文件头只用于把同一份 DIB 交给独立解码器验证。
+    let mut bmp = b"BM".to_vec();
+    bmp.extend_from_slice(&(14 + dib.len() as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&(14 + 124u32).to_le_bytes());
+    bmp.extend_from_slice(&dib);
+    let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)?.to_rgba8();
+    assert_eq!(decoded, rgba);
+    Ok(())
 }
 
 #[cfg(test)]

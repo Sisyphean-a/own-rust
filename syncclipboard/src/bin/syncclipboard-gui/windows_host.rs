@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage,
 };
 
+use super::quick_history::{self, QuickHistory};
+
 pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result<()> {
     let Some(_instance) = acquire_instance()? else {
         return Ok(());
@@ -25,6 +27,25 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
     let exe = std::env::current_exe().context("无法定位桌面程序")?;
     let tray = DesktopTray::new().context("无法创建系统托盘")?;
     let mut controller = DesktopController::new(paths, no_proxy)?;
+    let mut history = match QuickHistory::new(&root) {
+        Ok(history) => {
+            if history.waiting_for_hotkey() {
+                controller.handle(DesktopAction::Log(
+                    "Ctrl+` 已被占用；释放后会自动启用本地剪贴板面板".into(),
+                ));
+            }
+            Some(history)
+        }
+        Err(error) => {
+            let message = format!("本地剪贴板历史未启动：{error:#}");
+            controller.handle(DesktopAction::Log(message.clone()));
+            let _ = notify_rust::Notification::new()
+                .summary("本地剪贴板历史")
+                .body(&message)
+                .show();
+            None
+        }
+    };
     let mut viewer = None;
     if show {
         open_viewer(&mut viewer, &mut controller, &exe, &root, no_proxy);
@@ -44,6 +65,14 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             },
+        }
+        if let Some(history) = &mut history {
+            if let Err(error) = history.handle(&message, &exe, &root) {
+                let message = format!("无法打开本地剪贴板面板：{error:#}");
+                controller.handle(DesktopAction::Log(message.clone()));
+                quick_history::show_error(&message);
+            }
+            history.poll(|error| controller.handle(DesktopAction::Log(error)));
         }
         if let Some(window) = &mut viewer {
             let drained = loop {

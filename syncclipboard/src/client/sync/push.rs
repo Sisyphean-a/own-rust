@@ -7,8 +7,10 @@ use super::{EngineEvent, SyncEngine};
 
 impl SyncEngine {
     pub async fn push_clipboard(&mut self, force: bool) -> Result<Option<String>> {
-        let content = self.read_clipboard()?;
         let sequence = self.clipboard.sequence();
+        let Some(content) = self.read_clipboard_for_upload(sequence)? else {
+            return Ok(None);
+        };
         if let Some(reason) = self.clipboard_filter_reason(&content) {
             self.emit(EngineEvent::Skipped(reason));
             self.state.last_clipboard_sequence = sequence;
@@ -221,7 +223,9 @@ impl SyncEngine {
             return Ok(());
         }
         // 先检查内容是否与最后一次上传/下载一致，避免本地写入回环。
-        let content = self.read_clipboard()?;
+        let Some(content) = self.read_clipboard_for_upload(sequence)? else {
+            return Ok(());
+        };
         if let Some(reason) = self.clipboard_filter_reason(&content) {
             self.state.last_clipboard_sequence = sequence;
             self.emit(EngineEvent::Skipped(reason));

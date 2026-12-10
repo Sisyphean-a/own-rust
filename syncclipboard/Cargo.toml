@@ -28,7 +28,7 @@ required-features = ["gui"]
 [features]
 default = ["server"]
 server = ["dep:axum", "dep:axum-server", "dep:mime_guess", "dep:serde_urlencoded"]
-gui = ["dep:eframe", "dep:raw-window-handle", "dep:tray-icon"]
+gui = ["dep:eframe", "dep:png", "dep:raw-window-handle", "dep:tray-icon", "rusqlite/blob"]
 
 [dependencies]
 anyhow = "1"
@@ -74,6 +74,7 @@ fs2 = "0.4"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 [target.'cfg(windows)'.dependencies]
+png = { version = "0.18", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -85,6 +86,7 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

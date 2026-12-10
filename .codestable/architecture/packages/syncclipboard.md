@@ -20,6 +20,7 @@
 - [`client::sync`](../../../syncclipboard/src/client/sync.rs) 编排剪贴板上传、拉取、远端事件与历史同步；底层请求和存储适配留在 `client::api`、`client::remote`，数据落库和合并留在 `client::history`。
 - [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。
 - [`syncclipboard-gui.rs`](../../../syncclipboard/src/bin/syncclipboard-gui.rs) 只负责启动组装。`syncclipboard-gui/app` 组合设置、历史页面和桌面会话；页面各自持有编辑状态，桌面会话收发后台动作和状态，不另立同步流程。
+- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的面板。热键占用不阻止采集，释放后由后台重新注册；面板只渲染可见行，并按需从库中流式解码缩略图，不在托盘进程缓存预览。系统剪贴板适配为远端写入和本地回贴附加不同的格式标记，标记和内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
 
 ## 依赖方向
 
@@ -43,7 +44,7 @@
 
 - 服务端兼容官方 EF Core 数据库，支持与官方服务端之间切换；客户端不读取官方客户端本地配置。
 - 系统剪贴板适配见 [`client/clipboard.rs`](../../../syncclipboard/src/client/clipboard.rs)。Windows 和 Linux 支持文本、图片及文件列表；macOS 只支持文本与图片。Linux 使用 arboard 的 X11 或 Wayland Data Control 后端，并在客户端运行期间保留句柄，避免写入后立即失去剪贴板所有权。
-- GUI 覆盖状态、配置、历史和一次性操作，包含系统托盘、开机启动和单实例。Windows 用同一个 EXE 运行两个进程：常驻后台独占托盘、同步引擎和单实例锁，不初始化 egui；按需启动的 GUI 通过匿名管道与后台通信，关窗就退出 GUI 进程并释放其内存。非 Windows 保持同进程桌面宿主。未实现自动更新、全局快捷键/粘贴模拟和完整 i18n。
+- GUI 覆盖状态、配置、历史和一次性操作，包含系统托盘、开机启动和单实例。Windows 用同一个 EXE 运行常驻后台和按需窗口：后台独占托盘、同步引擎和单实例锁，不初始化 egui；管理窗口通过匿名管道与后台通信，本地剪贴板历史面板可通过全局快捷键打开，窗口关闭后退出各自的图形进程。非 Windows 保持同进程桌面宿主，没有本地快捷面板。未实现自动更新和完整 i18n。
 - 客户端实现官方 SyncClipboard、WebDAV、S3 三种远端；WebDAV/S3 仅同步当前 profile，不提供远端历史。
 - 客户端可关闭自动历史同步；此开关不改变当前 profile 的兼容上传下载和本地数据管理。GUI 不进入历史页就不打开列表用的历史库。
 - 不复刻官方桌面 UI 的视觉细节。

@@ -4149,6 +4149,7 @@ dependencies = [
  "mime_guess",
  "notify-rust",
  "percent-encoding",
+ "png",
  "raw-window-handle",
  "rcgen",
  "regex",
