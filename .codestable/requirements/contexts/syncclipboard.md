@@ -1,0 +1,30 @@
+# SyncClipboard 领域上下文
+
+## 语言
+
+- **Profile**：一次可同步的剪贴板内容，类型为 `Text`、`Image`、`File` 或 `Group`，Identity 为 `profileId = "{Type}-{Hash}"`。
+- **Profile Hash**：内容的 SHA-256 大写十六进制标识。文本取 UTF-8 全文；文件与图片取 `{文件名}|{内容SHA-256大写}` 的 SHA-256；多文件组取排序后的条目描述串拼接哈希。
+- **Transfer Data**：大文本、图片、单文件和多文件组在服务端与历史中的二进制载荷；文本超过 10240 个 UTF-16 码元时改为附加文件。
+- **History Record**：带版本、时间戳、标签、标题、星标、置顶和删除标记的历史条目，版本冲突按时间窗口规则解决。
+- **Built-in Server**：客户端内嵌的 SyncClipboard 服务端；独立服务端与内嵌服务端共享同一实现。
+- **Capabilities**：服务端通过 `/api/capabilities` 声明 `historySync`、`historyTags`、`historyTitle`；旧服务端返回 404 时按 `/api/version` 回退。
+
+## 稳定规则
+
+- 对外协议以官方 SyncClipboard 实现为准：HTTP 路径、JSON 字段名与大小写、Basic 认证、WebDAV 方法、`X-SyncClipboard-Transfer-Data-Hash` 头、SignalR `/SyncClipboardHub` 的 JSON 消息必须一致。
+- 所有 SHA-256 对外规范化时使用 64 位大写十六进制；比较大小写不敏感。
+- 历史更新使用 `version` 与 `lastModified` 共同判定：两者时间差在 5 分钟内时以版本号为准，否则以较新的修改时间为准。
+- 删除历史条目是软删除；软删除超过 30 天的记录才物理清理。自动清理保护星标、置顶以及按配置保护带标签或标题的记录。
+- 服务端传输数据必须按 profile 重新校验哈希后才能进入历史；校验失败返回 422 `history_data_invalid`，不得保留无效文件。
+- 当前 profile 缓存只在设置 profile 或传输文件目录变更时失效；读取 `SyncClipboard.json` 缓存与官方行为一致。
+- `SyncClipboard.json` 磁盘格式使用官方默认序列化的 PascalCase，HTTP JSON 使用 camelCase；服务端必须能读回官方文件并写出官方可读文件。
+- 客户端把收到且未删除的 profile 视为当前剪贴板内容；本地元数据修改先落本地并标记待推送，由运行中的引擎或显式同步推送。
+- 独立服务端与内置服务端使用同一套路由和历史库实现；客户端的 CLI、GUI 共用同一同步引擎。
+
+## 不变条件
+
+- 服务端不能因为重启、缓存或清理改变 `SyncClipboard.json` 的协议结构。
+- 文本、文件、图片和多文件组在不同客户端之间必须能通过传输数据还原为相同内容与相同 profile hash。
+- 认证失败统一返回 401 并携带 `WWW-Authenticate: Basic realm="SyncClipboard"`。
+- 服务端 SQLite 表结构与官方 EF Core 迁移兼容，双向切换服务端不得要求导出/导入历史。
+- 同一份线上协议只能有一处实现来源：客户端与服务端都复用 `core` 的模型、哈希和 profile 代码。

@@ -1,0 +1,15 @@
+services:
+  syncclipboard-server:
+    build:
+      context: ..
+      dockerfile: syncclipboard/Dockerfile
+    image: syncclipboard-server-rust:latest
+    container_name: syncclipboard-server-rust
+    restart: unless-stopped
+    ports:
+      - "5033:5033"
+    environment:
+      - SYNCCLIPBOARD_USERNAME=admin
+      - SYNCCLIPBOARD_PASSWORD=admin
+    volumes:
+      - ./runtime/docker-server:/app/data

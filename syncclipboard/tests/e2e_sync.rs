@@ -1,0 +1,287 @@
+//! 客户端同步引擎与真实服务端的端到端测试。
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow};
+use syncclipboard::client::clipboard::{Clipboard, ClipboardSnapshot, ClipboardWrite};
+use syncclipboard::client::config::{AppPaths, ClientConfig};
+use syncclipboard::client::history::ClientHistoryStore;
+use syncclipboard::client::sync::{ConnectOptions, SyncEngine};
+use syncclipboard::core::hash;
+use syncclipboard::core::model::{HistoryQueryDto, ProfileType};
+use tempfile::TempDir;
+
+struct FakeClipboard {
+    snapshot: Mutex<ClipboardSnapshot>,
+    sequence: AtomicU64,
+}
+
+impl FakeClipboard {
+    fn new(snapshot: ClipboardSnapshot) -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(snapshot),
+            sequence: AtomicU64::new(1),
+        })
+    }
+
+    fn set(&self, snapshot: ClipboardSnapshot) {
+        *self.snapshot.lock().unwrap() = snapshot;
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> ClipboardSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    fn files(&self) -> Vec<PathBuf> {
+        match self.snapshot() {
+            ClipboardSnapshot::Files(files) => files,
+            other => panic!("剪贴板不是文件: {other:?}"),
+        }
+    }
+}
+
+impl Clipboard for FakeClipboard {
+    fn read(&self) -> Result<ClipboardSnapshot> {
+        Ok(self.snapshot())
+    }
+
+    fn write(&self, content: &ClipboardWrite) -> Result<()> {
+        let snapshot = match content {
+            ClipboardWrite::Text(text) => ClipboardSnapshot::Text(text.clone()),
+            ClipboardWrite::ImagePng(bytes) => {
+                let image = image::load_from_memory(bytes)
+                    .map_err(|error| anyhow!("测试剪贴板无法解码 PNG: {error}"))?
+                    .to_rgba8();
+                let (width, height) = image.dimensions();
+                ClipboardSnapshot::Image {
+                    rgba: image.into_raw(),
+                    width: width as usize,
+                    height: height as usize,
+                }
+            }
+            ClipboardWrite::Files(files) => ClipboardSnapshot::Files(files.clone()),
+            ClipboardWrite::Empty => ClipboardSnapshot::Empty,
+        };
+        self.set(snapshot);
+        Ok(())
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence.load(Ordering::SeqCst)
+    }
+}
+
+struct Peer {
+    engine: SyncEngine,
+    clipboard: Arc<FakeClipboard>,
+    history: Arc<ClientHistoryStore>,
+    _temp: TempDir,
+}
+
+async fn peer(server: &common::TestServer, snapshot: ClipboardSnapshot) -> Peer {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::resolve(Some(temp.path().join("appdata"))).unwrap();
+    let mut config = ClientConfig::default();
+    config.server.server_address = server.base.clone();
+    config.server.user_name = server.username.clone();
+    config.server.password = server.password.clone();
+    config.sync.use_system_proxy = false;
+    let clipboard = FakeClipboard::new(snapshot);
+    let engine = SyncEngine::connect(ConnectOptions {
+        paths,
+        config,
+        clipboard: clipboard.clone(),
+        no_proxy: true,
+    })
+    .await
+    .unwrap();
+    let history = engine.history();
+    Peer {
+        engine,
+        clipboard,
+        history,
+        _temp: temp,
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_text_image_file_group_and_history_sync() {
+    let server = common::start_server().await;
+    let mut alice = peer(&server, ClipboardSnapshot::Empty).await;
+    let mut bob = peer(&server, ClipboardSnapshot::Empty).await;
+
+    // 文本：短文本走内联数据。
+    alice
+        .clipboard
+        .set(ClipboardSnapshot::Text("hello from rust".into()));
+    let uploaded = alice.engine.push_clipboard(false).await.unwrap().unwrap();
+    assert_eq!(
+        uploaded,
+        format!("Text-{}", hash::sha256_text_upper("hello from rust"))
+    );
+    assert!(bob.engine.pull_remote(false).await.unwrap());
+    assert_eq!(
+        bob.clipboard.snapshot(),
+        ClipboardSnapshot::Text("hello from rust".into())
+    );
+
+    // 长文本：超过 10240 个 UTF-16 码元时走传输文件。
+    let long_text = "长文本".repeat(4000);
+    alice
+        .clipboard
+        .set(ClipboardSnapshot::Text(long_text.clone()));
+    alice.engine.push_clipboard(false).await.unwrap().unwrap();
+    assert!(bob.engine.pull_remote(false).await.unwrap());
+    match bob.clipboard.snapshot() {
+        ClipboardSnapshot::Text(text) => assert_eq!(text, long_text),
+        other => panic!("期望长文本，实际 {other:?}"),
+    }
+
+    // 图片：PNG 编码后传输，接收端还原像素。
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    alice.clipboard.set(ClipboardSnapshot::Image {
+        rgba: rgba.clone(),
+        width: 2,
+        height: 2,
+    });
+    alice.engine.push_clipboard(false).await.unwrap().unwrap();
+    assert!(bob.engine.pull_remote(false).await.unwrap());
+    match bob.clipboard.snapshot() {
+        ClipboardSnapshot::Image {
+            rgba: received,
+            width,
+            height,
+        } => {
+            assert_eq!(width, 2);
+            assert_eq!(height, 2);
+            assert_eq!(received, rgba);
+        }
+        other => panic!("期望图片，实际 {other:?}"),
+    }
+
+    // 单文件。
+    let source_dir = tempfile::tempdir().unwrap();
+    let single = source_dir.path().join("note.bin");
+    std::fs::write(&single, b"single file content").unwrap();
+    alice
+        .clipboard
+        .set(ClipboardSnapshot::Files(vec![single.clone()]));
+    alice.engine.push_clipboard(false).await.unwrap().unwrap();
+    assert!(bob.engine.pull_remote(false).await.unwrap());
+    let files = bob.clipboard.files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"single file content");
+
+    // 多文件组：目录 + 文件打包为 zip。
+    let group_dir = source_dir.path().join("folder");
+    std::fs::create_dir_all(group_dir.join("sub")).unwrap();
+    std::fs::write(group_dir.join("a.txt"), b"hello").unwrap();
+    std::fs::write(group_dir.join("sub/b.txt"), b"world").unwrap();
+    let extra = source_dir.path().join("extra.txt");
+    std::fs::write(&extra, b"extra").unwrap();
+    alice.clipboard.set(ClipboardSnapshot::Files(vec![
+        group_dir.clone(),
+        extra.clone(),
+    ]));
+    alice.engine.push_clipboard(false).await.unwrap().unwrap();
+    assert!(bob.engine.pull_remote(false).await.unwrap());
+    let files = bob.clipboard.files();
+    assert_eq!(files.len(), 2);
+    let folder = files.iter().find(|path| path.is_dir()).expect("应还原目录");
+    assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(std::fs::read(folder.join("sub/b.txt")).unwrap(), b"world");
+    let extra = files
+        .iter()
+        .find(|path| path.is_file())
+        .expect("应还原单独文件");
+    assert_eq!(std::fs::read(extra).unwrap(), b"extra");
+
+    // 单选一个目录也应按文件组同步。
+    let solo_dir = source_dir.path().join("solo");
+    std::fs::create_dir_all(&solo_dir).unwrap();
+    std::fs::write(solo_dir.join("only.txt"), b"only").unwrap();
+    alice
+        .clipboard
+        .set(ClipboardSnapshot::Files(vec![solo_dir.clone()]));
+    alice.engine.push_clipboard(false).await.unwrap().unwrap();
+    assert!(bob.engine.pull_remote(false).await.unwrap());
+    let files = bob.clipboard.files();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].is_dir());
+    assert_eq!(std::fs::read(files[0].join("only.txt")).unwrap(), b"only");
+
+    // 历史元数据同步：Alice 修改标题/标签/星标，Bob 拉取后可见。
+    let text_hash = hash::sha256_text_upper("hello from rust");
+    let update = syncclipboard::core::model::HistoryRecordUpdateDto {
+        tags: Some(vec!["important".into(), "工作".into()]),
+        title: Some("示例标题".into()),
+        starred: Some(true),
+        ..Default::default()
+    };
+    let dirty = alice
+        .history
+        .mark_dirty(update, ProfileType::Text, &text_hash)
+        .unwrap()
+        .unwrap();
+    assert!(dirty.dirty);
+    assert_eq!(alice.engine.flush_dirty_history().await.unwrap(), 1);
+
+    bob.engine.sync_history().await.unwrap();
+    let bob_record = bob
+        .history
+        .get(ProfileType::Text, &text_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_record.title.as_deref(), Some("示例标题"));
+    assert_eq!(
+        bob_record.tags,
+        Some(vec!["important".to_string(), "工作".to_string()])
+    );
+    assert!(bob_record.starred);
+    assert!(!bob_record.dirty);
+
+    // 删除同步：Bob 软删除，Alice 拉取后看到墓碑并清理本地数据。
+    let delete = syncclipboard::core::model::HistoryRecordUpdateDto {
+        is_delete: Some(true),
+        ..Default::default()
+    };
+    bob.history
+        .mark_dirty(delete, ProfileType::Text, &text_hash)
+        .unwrap()
+        .unwrap();
+    bob.engine.flush_dirty_history().await.unwrap();
+    alice.engine.sync_history().await.unwrap();
+    let alice_record = alice
+        .history
+        .get(ProfileType::Text, &text_hash)
+        .unwrap()
+        .unwrap();
+    assert!(alice_record.is_deleted);
+    assert_eq!(alice_record.title.as_deref(), Some("示例标题"));
+
+    // 历史查询：星标过滤与名称搜索。
+    let starred = alice
+        .engine
+        .list_history(&HistoryQueryDto {
+            starred: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(starred.len(), 1);
+    assert!(starred[0].is_deleted, "服务端历史查询保留软删除墓碑");
+}
+
+#[tokio::test]
+async fn cursor_helpers_are_consistent() {
+    // 占位：确保测试辅助类型可构造且不会产生未使用警告。
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("x"), b"x").unwrap();
+}

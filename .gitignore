@@ -1,0 +1,15 @@
+# 工具与临时状态
+.codegraph/
+.tmp/
+
+# Rust 构建产物
+target/
+**/*.rs.bk
+
+# 本地运行期数据（不纳入构建，也不纳入版本控制）
+syncclipboard/runtime/
+syncclipboard/appdata/
+
+# 测试与构建遗留的可执行文件
+**/*.exe
+**/*.pdb
