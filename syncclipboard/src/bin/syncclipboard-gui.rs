@@ -1,79 +1,129 @@
-//! SyncClipboard 桌面图形界面（egui）。
-//!
-//! 提供连接状态、一次性同步、配置编辑和本地历史管理。后台引擎与 CLI 使用
-//! 完全相同的协议和同步实现。
+//! SyncClipboard 桌面设置与状态窗口。
 
-use std::collections::VecDeque;
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::task::JoinHandle;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-use syncclipboard::client::clipboard::create_clipboard;
 use syncclipboard::client::config::{AppPaths, ClientConfig, ServerType};
+#[cfg(windows)]
+use syncclipboard::client::desktop::ViewerUpdate;
+use syncclipboard::client::desktop::{
+    Connection, DesktopAction, DesktopState, Feedback, icon, profile_label,
+};
+#[cfg(not(windows))]
+use syncclipboard::client::desktop::{
+    DesktopController,
+    tray::{DesktopTray, TrayAction},
+};
 use syncclipboard::client::history::{ClientHistoryStore, LocalRecord};
-use syncclipboard::client::sync::{ConnectOptions, EngineCommand, EngineEvent, SyncEngine};
+use syncclipboard::client::sync::EngineCommand;
 use syncclipboard::core::model::{
     HistoryQueryDto, HistoryRecordUpdateDto, ProfileType, ProfileTypeFilter,
 };
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut data_dir = None;
+    let mut no_proxy = false;
+    let mut smoke_test = false;
+    #[cfg(windows)]
+    let mut viewer = false;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--data-dir") => {
+                data_dir = Some(PathBuf::from(args.next().ok_or("缺少数据目录")?))
+            }
+            Some("--no-proxy") => no_proxy = true,
+            Some("--smoke-test") => smoke_test = true,
+            #[cfg(windows)]
+            Some("--agent-view") => viewer = true,
+            _ => return Err("未知的桌面启动参数".into()),
+        }
+    }
+    let paths = AppPaths::resolve(data_dir)?;
+    if smoke_test {
+        let _store = ClientHistoryStore::open(&paths.database_path, &paths.history_dir)?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if !viewer {
+        let exe = std::env::current_exe()?.with_file_name("syncclipboard-agent.exe");
+        let mut command = std::process::Command::new(exe);
+        command.arg("--show").arg("--data-dir").arg(&paths.root);
+        if no_proxy {
+            command.arg("--no-proxy");
+        }
+        if let Err(error) = command.spawn() {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+            let text = windows::core::HSTRING::from(format!(
+                "无法启动桌面后台：{error}。请确认 syncclipboard-agent.exe 与 GUI 在同一目录。"
+            ));
+            unsafe {
+                MessageBoxW(None, &text, windows::core::w!("剪贴板同步"), MB_ICONERROR);
+            }
+            return Err(error.into());
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let Some(_instance) = syncclipboard::client::platform::acquire_instance()? else {
+        return Ok(());
+    };
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-
-    let mut data_dir = None;
-    let mut no_proxy = false;
-    let mut smoke_test = false;
-    let mut arguments = std::env::args().skip(1);
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--data-dir" => data_dir = arguments.next().map(PathBuf::from),
-            "--no-proxy" => no_proxy = true,
-            "--smoke-test" => smoke_test = true,
-            _ => {}
-        }
-    }
-    let paths = AppPaths::resolve(data_dir).expect("无法初始化客户端数据目录");
-    let _instance = syncclipboard::client::platform::acquire_instance().expect("无法创建单实例锁");
-    if _instance.is_none() {
-        eprintln!("另一个 SyncClipboard 实例正在运行");
-        return Ok(());
-    }
-    let config = ClientConfig::load(&paths).unwrap_or_default();
-    if smoke_test {
-        let store = ClientHistoryStore::open(&paths.database_path, &paths.history_dir)
-            .expect("无法打开本地历史库");
-        println!(
-            "gui smoke ok: {} records, data={}",
-            store.all().map(|records| records.len()).unwrap_or(0),
-            paths.root.display()
-        );
-        return Ok(());
-    }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([880.0, 560.0])
-            .with_title("剪贴板同步"),
-        ..Default::default()
-    };
+    let config = ClientConfig::load(&paths)?;
+    let app = GuiApp::new(
+        paths,
+        config,
+        #[cfg(not(windows))]
+        no_proxy,
+    )?;
     eframe::run_native(
         "SyncClipboard",
-        options,
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1100.0, 700.0])
+                .with_min_inner_size([880.0, 560.0])
+                .with_title("剪贴板同步")
+                .with_icon(egui::IconData {
+                    rgba: icon::rgba(64),
+                    width: 64,
+                    height: 64,
+                }),
+            ..Default::default()
+        },
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
-            Ok(Box::new(GuiApp::new(paths, config, no_proxy)))
+            Ok(Box::new(app))
         }),
-    )
+    )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn connect_viewer() -> std::sync::mpsc::Receiver<ViewerUpdate> {
+    use std::io::BufRead;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let Ok(update) = serde_json::from_str(&line) else {
+                break;
+            };
+            if tx.send(update).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,80 +141,25 @@ enum SettingsPage {
     Server,
 }
 
-#[derive(PartialEq, Eq)]
-enum Connection {
-    Stopped,
-    Connecting,
-    Ready,
-    Realtime,
-    Polling,
-    BuiltIn,
-    Failed,
-}
-
-impl Connection {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Stopped => "同步已停止",
-            Self::Connecting => "正在连接",
-            Self::Ready => "已连接",
-            Self::Realtime => "实时连接正常",
-            Self::Polling => "已切换至轮询",
-            Self::BuiltIn => "仅内置服务端",
-            Self::Failed => "连接失败",
-        }
-    }
-
-    fn color(&self) -> egui::Color32 {
-        match self {
-            Self::Ready | Self::Realtime | Self::BuiltIn => SUCCESS,
-            Self::Connecting | Self::Polling => WARNING,
-            Self::Failed => DANGER,
-            Self::Stopped => MUTED,
-        }
-    }
-}
-
-enum GuiMessage {
-    Ready,
-    Failed(&'static str, String),
-    BuiltInFailed(String),
-    Event(EngineEvent),
-}
-
-struct Feedback {
-    text: String,
-    error: bool,
-}
-
-struct ActiveRemote {
-    address: String,
-    kind: ServerType,
-    auto_upload: bool,
-    auto_pull: bool,
-}
-
 struct GuiApp {
     paths: AppPaths,
     config: ClientConfig,
-    no_proxy: bool,
-    runtime: tokio::runtime::Runtime,
+    state: DesktopState,
+    #[cfg(windows)]
+    updates: std::sync::mpsc::Receiver<ViewerUpdate>,
+    #[cfg(not(windows))]
+    controller: DesktopController,
+    #[cfg(not(windows))]
+    tray: Option<DesktopTray>,
+    #[cfg(not(windows))]
+    tray_initialized: bool,
+    #[cfg(not(windows))]
+    allow_close: bool,
     tab: Tab,
     settings_page: SettingsPage,
-    status: Connection,
-    connection_error: Option<&'static str>,
     connecting_since: Option<Instant>,
-    active_server: Option<ActiveRemote>,
-    pending: Option<(EngineCommand, Instant)>,
-    feedback: Option<Feedback>,
+    pending_since: Option<Instant>,
     settings_feedback: Option<Feedback>,
-    transfers: VecDeque<(String, &'static str, ProfileType)>,
-    logs: VecDeque<String>,
-    gui_tx: UnboundedSender<GuiMessage>,
-    gui_rx: UnboundedReceiver<GuiMessage>,
-    command_tx: Option<mpsc::Sender<EngineCommand>>,
-    engine_task: Option<JoinHandle<()>>,
-    builtin_task: Option<JoinHandle<()>>,
     history: Option<ClientHistoryStore>,
     records: Vec<LocalRecord>,
     filter_page: i32,
@@ -182,49 +177,41 @@ struct GuiApp {
     max_file_mb: u64,
     show_password: bool,
     needs_history_refresh: bool,
-    tray: Option<TrayIcon>,
-    tray_initialized: bool,
-    tray_show_id: Option<MenuId>,
-    tray_start_id: Option<MenuId>,
-    tray_stop_id: Option<MenuId>,
-    tray_exit_id: Option<MenuId>,
-    allow_close: bool,
 }
 
 impl GuiApp {
-    fn new(paths: AppPaths, config: ClientConfig, no_proxy: bool) -> Self {
-        let (gui_tx, gui_rx) = mpsc::unbounded_channel();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(2)
-            .build()
-            .expect("无法创建 Tokio 运行时");
-        let history = ClientHistoryStore::open(&paths.database_path, &paths.history_dir)
-            .map_err(|error| tracing::error!("无法打开本地历史库: {error:#}"))
-            .ok();
+    fn new(
+        paths: AppPaths,
+        config: ClientConfig,
+        #[cfg(not(windows))] no_proxy: bool,
+    ) -> anyhow::Result<Self> {
         let max_file_mb = (config.sync.max_file_bytes / (1024 * 1024)).max(1);
-        let mut app = Self {
+        #[cfg(not(windows))]
+        let controller = DesktopController::new(paths.clone(), no_proxy)?;
+        Ok(Self {
             paths,
             config,
-            no_proxy,
-            runtime,
+            max_file_mb,
+            #[cfg(windows)]
+            state: DesktopState::default(),
+            #[cfg(not(windows))]
+            state: controller.state.clone(),
+            #[cfg(windows)]
+            updates: connect_viewer(),
+            #[cfg(not(windows))]
+            controller,
+            #[cfg(not(windows))]
+            tray: None,
+            #[cfg(not(windows))]
+            tray_initialized: false,
+            #[cfg(not(windows))]
+            allow_close: false,
             tab: Tab::Overview,
             settings_page: SettingsPage::Remote,
-            status: Connection::Stopped,
-            connection_error: None,
             connecting_since: None,
-            active_server: None,
-            pending: None,
-            feedback: None,
+            pending_since: None,
             settings_feedback: None,
-            transfers: VecDeque::new(),
-            logs: VecDeque::new(),
-            gui_tx,
-            gui_rx,
-            command_tx: None,
-            engine_task: None,
-            builtin_task: None,
-            history,
+            history: None,
             records: Vec::new(),
             filter_page: 1,
             filter_search: String::new(),
@@ -238,315 +225,96 @@ impl GuiApp {
             confirm_delete: None,
             confirm_clear_logs: false,
             history_error: None,
-            max_file_mb,
             show_password: false,
             needs_history_refresh: true,
-            tray: None,
-            tray_initialized: false,
-            tray_show_id: None,
-            tray_start_id: None,
-            tray_stop_id: None,
-            tray_exit_id: None,
-            allow_close: false,
-        };
-        app.log(format!("数据目录：{}", app.paths.root.display()));
-        if app.config.sync.sync_switch_on || app.config.built_in_server.switch_on {
-            app.start_sync();
+        })
+    }
+
+    fn action(&mut self, action: DesktopAction) {
+        #[cfg(not(windows))]
+        self.controller.handle(action);
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let mut pipe = std::io::stdout().lock();
+            let result = serde_json::to_writer(&mut pipe, &action)
+                .map_err(std::io::Error::other)
+                .and_then(|_| pipe.write_all(b"\n"))
+                .and_then(|_| pipe.flush());
+            if result.is_err() {
+                self.disconnected();
+            }
         }
-        app
+    }
+
+    #[cfg(windows)]
+    fn disconnected(&mut self) {
+        self.set_state(DesktopState {
+            status: Connection::Failed,
+            connection_error: Some("后台已断开。请关闭窗口后重新启动剪贴板同步。".into()),
+            ..Default::default()
+        });
+    }
+
+    fn set_state(&mut self, state: DesktopState) {
+        if state.status != self.state.status {
+            self.connecting_since = (state.status == Connection::Connecting).then(Instant::now);
+        }
+        if state.pending != self.state.pending {
+            self.pending_since = state.pending.then(Instant::now);
+        }
+        self.needs_history_refresh |= state.history_revision != self.state.history_revision;
+        self.state = state;
     }
 
     fn log(&mut self, message: impl Into<String>) {
-        let timestamp = chrono::Local::now().format("%H:%M:%S");
-        self.logs
-            .push_back(format!("[{timestamp}] {}", message.into()));
-        while self.logs.len() > 500 {
-            self.logs.pop_front();
-        }
+        self.action(DesktopAction::Log(message.into()));
     }
 
     fn start_sync(&mut self) {
-        self.stop_sync();
         self.config.sync.max_file_bytes = self.max_file_mb.saturating_mul(1024 * 1024);
         if let Err(error) = self
             .config
             .validate()
             .and_then(|_| self.config.save(&self.paths))
         {
-            self.connection_failed("无法启动同步，请检查设置或查看日志。", &error.to_string());
+            let text = format!("无法启动同步：{error}。请检查设置后重试。");
+            self.log(&text);
+            self.state.feedback = Some(Feedback { text, error: true });
             return;
         }
-
-        if self.config.built_in_server.switch_on {
-            match self.config.built_in_server.to_server_config(&self.paths) {
-                Ok(server_config) => {
-                    let sender = self.gui_tx.clone();
-                    let task = self.runtime.spawn(async move {
-                        if let Err(error) = syncclipboard::server::run(server_config).await {
-                            let _ = sender.send(GuiMessage::BuiltInFailed(format!("{error:#}")));
-                        }
-                    });
-                    self.builtin_task = Some(task);
-                    self.log(format!(
-                        "正在启动内置服务端，端口 {}",
-                        self.config.built_in_server.port
-                    ));
-                }
-                Err(error) => {
-                    self.connection_failed("内置服务端配置无效，请检查设置。", &error.to_string())
-                }
-            }
-        }
-
-        if !self.config.server.is_configured() {
-            if self.builtin_task.is_some() {
-                self.status = Connection::BuiltIn;
-            }
-            return;
-        }
-        let sync = &self.config.sync;
-        self.active_server = Some(ActiveRemote {
-            address: self.config.server.server_address.clone(),
-            kind: self.config.server.server_type,
-            auto_upload: sync.sync_switch_on && sync.push_switch_on,
-            auto_pull: sync.sync_switch_on && sync.pull_switch_on,
-        });
-        self.status = Connection::Connecting;
-        self.connecting_since = Some(Instant::now());
-        let paths = self.paths.clone();
-        let config = self.config.clone();
-        let no_proxy = self.no_proxy || !config.sync.use_system_proxy;
-        let sender = self.gui_tx.clone();
-        let (command_tx, command_rx) = mpsc::channel(8);
-        let task = self.runtime.spawn(async move {
-            let options = ConnectOptions {
-                paths,
-                config,
-                clipboard: create_clipboard(),
-                no_proxy,
-            };
-            match SyncEngine::connect(options).await {
-                Ok(mut engine) => {
-                    let mut events = engine.subscribe();
-                    let _ = sender.send(GuiMessage::Ready);
-                    let forward = sender.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match events.recv().await {
-                                Ok(event) => {
-                                    if forward.send(GuiMessage::Event(event)).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    continue;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                    });
-                    if let Err(error) = engine.run_with_commands(command_rx).await {
-                        let _ = sender.send(GuiMessage::Failed(
-                            "同步中断，请重新启动同步。",
-                            format!("{error:#}"),
-                        ));
-                    }
-                }
-                Err(error) => {
-                    let _ = sender.send(GuiMessage::Failed(
-                        "无法连接远端，请检查地址、账号和网络后重试。",
-                        format!("{error:#}"),
-                    ));
-                }
-            }
-        });
-        self.engine_task = Some(task);
-        self.command_tx = Some(command_tx);
-        self.log("正在连接远端服务");
+        self.action(DesktopAction::Start);
     }
 
     fn stop_sync(&mut self) {
-        if let Some(task) = self.engine_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.builtin_task.take() {
-            task.abort();
-        }
-        self.command_tx = None;
-        // 每次停止都丢弃上一轮连接的事件，避免迟到的反馈覆盖新状态。
-        (self.gui_tx, self.gui_rx) = mpsc::unbounded_channel();
-        self.pending = None;
-        self.feedback = None;
-        self.connecting_since = None;
-        self.active_server = None;
-        self.connection_error = None;
-        if self.status != Connection::Stopped {
-            self.log("已停止同步");
-        }
-        self.status = Connection::Stopped;
+        self.action(DesktopAction::Stop);
     }
 
     fn running(&self) -> bool {
-        self.engine_task.is_some()
-    }
-
-    fn connection_failed(&mut self, message: &'static str, detail: &str) {
-        self.log(if detail.is_empty() {
-            message.into()
-        } else {
-            format!("{message} 诊断：{detail}")
-        });
-        self.connection_error = Some(message);
-        self.connecting_since = None;
-        self.status = Connection::Failed;
+        self.state.running
     }
 
     fn command_unavailable(&self) -> Option<&'static str> {
-        if self.pending.is_some() {
-            Some("请等待当前操作完成")
-        } else if self.status == Connection::Connecting {
-            Some("正在连接远端服务")
-        } else if !self.running() {
-            Some("请先启动同步")
-        } else {
-            None
-        }
+        self.state.command_unavailable()
     }
 
     fn send_command(&mut self, command: EngineCommand) {
-        if self.command_unavailable().is_none()
-            && self
-                .command_tx
-                .as_ref()
-                .is_some_and(|sender| sender.try_send(command).is_ok())
-        {
-            self.pending = Some((command, Instant::now()));
-            self.feedback = None;
-        } else {
-            self.feedback = Some(Feedback {
-                text: self
-                    .command_unavailable()
-                    .unwrap_or("同步任务未能接收操作，请重试")
-                    .into(),
-                error: true,
-            });
-        }
-    }
-
-    fn record_transfer(&mut self, direction: &'static str, profile_type: ProfileType, id: &str) {
-        self.log(format!(
-            "{direction} · {} · {id}",
-            profile_label(profile_type)
-        ));
-        self.transfers.push_front((
-            chrono::Local::now().format("%H:%M:%S").to_string(),
-            direction,
-            profile_type,
-        ));
-        self.transfers.truncate(5);
-        self.needs_history_refresh = true;
-    }
-
-    fn drain_messages(&mut self) {
-        while let Ok(message) = self.gui_rx.try_recv() {
-            match message {
-                GuiMessage::Ready => {
-                    self.status = Connection::Ready;
-                    self.connecting_since = None;
-                    self.log("已连接远端服务");
-                    self.needs_history_refresh = true;
-                }
-                GuiMessage::Failed(summary, detail) => self.connection_failed(summary, &detail),
-                GuiMessage::BuiltInFailed(detail) => {
-                    let summary = "内置服务端运行失败，请检查端口、证书设置或查看日志。";
-                    if self.running() {
-                        self.log(format!("{summary} 诊断：{detail}"));
-                        self.settings_feedback = Some(Feedback {
-                            text: summary.into(),
-                            error: true,
-                        });
-                    } else {
-                        self.connection_failed(summary, &detail);
-                    }
-                }
-                GuiMessage::Event(event) => match event {
-                    EngineEvent::Uploaded {
-                        profile_id,
-                        profile_type,
-                    } => self.record_transfer("已上传", profile_type, &profile_id),
-                    EngineEvent::Downloaded {
-                        profile_id,
-                        profile_type,
-                    } => self.record_transfer("已拉取", profile_type, &profile_id),
-                    EngineEvent::HistorySynced { records } => {
-                        self.log(format!("已同步历史记录（{records} 条）"));
-                        self.needs_history_refresh = true;
-                    }
-                    EngineEvent::Connected => {
-                        self.status = Connection::Realtime;
-                        self.log("实时连接已建立");
-                    }
-                    EngineEvent::Disconnected(reason) => {
-                        self.status = Connection::Polling;
-                        self.log(format!("实时连接已断开，继续轮询：{reason}"));
-                    }
-                    EngineEvent::Skipped(reason) => self.log(format!("已跳过：{reason}")),
-                    EngineEvent::CommandFinished(result) => {
-                        if let Some((command, _)) = self.pending.take() {
-                            let label = command_label(command);
-                            self.feedback = Some(match result {
-                                Ok(()) => {
-                                    let text = format!("{label}：已处理");
-                                    self.log(&text);
-                                    Feedback { text, error: false }
-                                }
-                                Err(detail) => {
-                                    self.log(&detail);
-                                    Feedback {
-                                        text: format!("{label}失败，请查看日志后重试。"),
-                                        error: true,
-                                    }
-                                }
-                            });
-                        }
-                    }
-                },
-            }
-        }
-        if self
-            .engine_task
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            self.engine_task = None;
-            self.command_tx = None;
-            self.pending = None;
-            if self.status != Connection::Failed {
-                self.status = if self.builtin_task.is_some() {
-                    Connection::BuiltIn
-                } else {
-                    Connection::Stopped
-                };
-            }
-        }
-        if self
-            .builtin_task
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            self.builtin_task = None;
-            if self.status == Connection::BuiltIn {
-                self.connection_failed("内置服务端已退出，请检查设置后重新启动。", "");
-            }
-        }
+        self.action(DesktopAction::Command(command));
     }
 
     fn refresh_history(&mut self) {
         self.needs_history_refresh = false;
-        let Some(store) = &self.history else {
-            self.history_error = Some("无法打开本地历史库，请检查数据目录后重启客户端。".into());
-            return;
-        };
+        if self.history.is_none() {
+            match ClientHistoryStore::open(&self.paths.database_path, &self.paths.history_dir) {
+                Ok(store) => self.history = Some(store),
+                Err(error) => {
+                    self.log(format!("无法打开本地历史库：{error:#}"));
+                    self.history_error = Some("无法打开本地历史库，请检查数据目录后刷新。".into());
+                    return;
+                }
+            }
+        }
+        let Some(store) = &self.history else { return };
         let query = HistoryQueryDto {
             only_untagged: self.filter_untagged,
             page: self.filter_page,
@@ -606,82 +374,18 @@ impl GuiApp {
                     record.version
                 ));
                 self.needs_history_refresh = true;
-                if self.command_unavailable().is_none() {
+                if self
+                    .state
+                    .active_server
+                    .as_ref()
+                    .is_some_and(|remote| remote.history_sync)
+                    && self.command_unavailable().is_none()
+                {
                     self.send_command(EngineCommand::SyncHistory);
                 }
             }
             Ok(None) => self.history_error = Some("这条历史记录已不存在，请刷新列表。".into()),
             Err(error) => self.history_error = Some(format!("无法更新历史记录：{error:#}")),
-        }
-    }
-
-    fn install_tray(&mut self) {
-        if self.tray_initialized {
-            return;
-        }
-        self.tray_initialized = true;
-        let menu = Menu::new();
-        let show = MenuItem::new("显示窗口", true, None);
-        let start = MenuItem::new("启动同步", true, None);
-        let stop = MenuItem::new("停止同步", true, None);
-        let separator = PredefinedMenuItem::separator();
-        let exit = MenuItem::new("退出程序", true, None);
-        if menu
-            .append_items(&[&show, &start, &stop, &separator, &exit])
-            .is_err()
-        {
-            return;
-        }
-        let icon = match tray_icon::Icon::from_rgba(make_tray_icon(), 32, 32) {
-            Ok(icon) => icon,
-            Err(error) => {
-                self.log(format!("无法生成托盘图标：{error}"));
-                return;
-            }
-        };
-        match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("剪贴板同步")
-            .with_icon(icon)
-            .build()
-        {
-            Ok(tray) => {
-                self.tray_show_id = Some(show.id().clone());
-                self.tray_start_id = Some(start.id().clone());
-                self.tray_stop_id = Some(stop.id().clone());
-                self.tray_exit_id = Some(exit.id().clone());
-                self.tray = Some(tray);
-                self.log("系统托盘已就绪");
-            }
-            Err(error) => self.log(format!("无法创建系统托盘：{error}")),
-        }
-    }
-
-    fn show_window(&self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-            egui::UserAttentionType::Informational,
-        ));
-    }
-
-    fn poll_tray(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if self.tray_show_id.as_ref() == Some(&event.id) {
-                self.show_window(ctx);
-            } else if self.tray_start_id.as_ref() == Some(&event.id) {
-                self.start_sync();
-            } else if self.tray_stop_id.as_ref() == Some(&event.id) {
-                self.stop_sync();
-            } else if self.tray_exit_id.as_ref() == Some(&event.id) {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(event, TrayIconEvent::Click { .. }) {
-                self.show_window(ctx);
-            }
         }
     }
 
@@ -699,6 +403,7 @@ impl GuiApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (server, kind) = self
+                    .state
                     .active_server
                     .as_ref()
                     .map(|remote| (remote.address.as_str(), remote.kind))
@@ -719,9 +424,9 @@ impl GuiApp {
     fn ui_status(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if self.tab != Tab::Overview {
-                status_dot(ui, self.status.color());
-                ui.label(self.status.label());
-            } else if let Some(remote) = &self.active_server
+                status_dot(ui, status_color(self.state.status));
+                ui.label(self.state.status.label());
+            } else if let Some(remote) = &self.state.active_server
                 && self.running()
             {
                 let state = |enabled| if enabled { "开启" } else { "关闭" };
@@ -736,7 +441,7 @@ impl GuiApp {
             } else {
                 ui.colored_label(MUTED, "自动剪贴板同步未运行");
             }
-            if let Some((_, started)) = self.pending
+            if let Some(started) = self.pending_since
                 && started.elapsed() >= Duration::from_millis(150)
             {
                 ui.separator();
@@ -754,8 +459,11 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("当前剪贴板").size(15.0).strong());
                 ui.add_space(8.0);
-                status_dot(ui, self.status.color());
-                ui.label(egui::RichText::new(self.status.label()).color(self.status.color()));
+                status_dot(ui, status_color(self.state.status));
+                ui.label(
+                    egui::RichText::new(self.state.status.label())
+                        .color(status_color(self.state.status)),
+                );
                 if self
                     .connecting_since
                     .is_some_and(|start| start.elapsed() >= Duration::from_millis(150))
@@ -763,12 +471,12 @@ impl GuiApp {
                     ui.add(egui::Spinner::new().size(16.0));
                 }
             });
-            if let Some(error) = self.connection_error {
+            if let Some(error) = self.state.connection_error.as_deref() {
                 ui.add_space(8.0);
                 ui.colored_label(DANGER, error);
             } else if !self.running()
                 && !self.config.server.is_configured()
-                && self.builtin_task.is_none()
+                && !self.state.builtin_running
             {
                 ui.add_space(8.0);
                 ui.colored_label(MUTED, "尚未配置远端。添加服务器后即可在设备间同步。");
@@ -777,7 +485,7 @@ impl GuiApp {
 
             let reason = self.command_unavailable();
             ui.horizontal_wrapped(|ui| {
-                if self.status == Connection::Connecting {
+                if self.state.status == Connection::Connecting {
                     if ui.button("取消连接").clicked() {
                         self.stop_sync();
                     }
@@ -785,12 +493,23 @@ impl GuiApp {
                     if ui
                         .add_enabled(reason.is_none(), primary("立即同步"))
                         .on_disabled_hover_text(reason.unwrap_or_default())
-                        .on_hover_text("同步剪贴板，同时同步已有历史记录")
+                        .on_hover_text(
+                            if self
+                                .state
+                                .active_server
+                                .as_ref()
+                                .is_some_and(|remote| remote.history_sync)
+                            {
+                                "同步剪贴板，同时同步历史记录"
+                            } else {
+                                "只同步当前剪贴板"
+                            },
+                        )
                         .clicked()
                     {
                         self.send_command(EngineCommand::SyncNow);
                     }
-                } else if self.builtin_task.is_some() {
+                } else if self.state.builtin_running {
                     if ui.button("停止服务端").clicked() {
                         self.stop_sync();
                     }
@@ -818,15 +537,15 @@ impl GuiApp {
                     }
                 }
                 if self.running()
-                    && self.status != Connection::Connecting
+                    && self.state.status != Connection::Connecting
                     && ui.button("停止同步").clicked()
                 {
                     self.stop_sync();
                 }
             });
-            if let Some(feedback) = &self.feedback {
+            if let Some(feedback) = &self.state.feedback {
                 ui.add_space(8.0);
-                feedback.show(ui);
+                show_feedback(ui, feedback);
             }
         });
 
@@ -840,16 +559,16 @@ impl GuiApp {
             });
         });
         ui.separator();
-        if self.transfers.is_empty() {
+        if self.state.transfers.is_empty() {
             ui.add_space(16.0);
             ui.colored_label(MUTED, "本次运行还没有传输记录。");
         }
-        for (time, direction, profile_type) in &self.transfers {
+        for (time, direction, profile_type) in &self.state.transfers {
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
                 ui.monospace(time);
                 ui.add_space(16.0);
-                ui.label(*direction);
+                ui.label(direction.as_str());
                 ui.colored_label(MUTED, profile_label(*profile_type));
             });
             ui.separator();
@@ -868,8 +587,8 @@ impl GuiApp {
         egui::Panel::bottom("settings_actions")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 12)))
             .show(ui, |ui| {
-                if let Some(feedback) = &self.settings_feedback {
-                    feedback.show(ui);
+                if let Some(feedback) = self.settings_feedback.as_ref().or(self.state.builtin_error.as_ref()) {
+                    show_feedback(ui, feedback);
                     ui.add_space(8.0);
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -964,6 +683,10 @@ impl GuiApp {
                     SettingsPage::Sync => {
                         ui.strong("同步方向");
                         ui.checkbox(&mut self.config.sync.sync_switch_on, "自动同步剪贴板");
+                        ui.checkbox(&mut self.config.sync.history_sync_on, "自动同步历史记录")
+                            .on_hover_text(
+                                "关闭后不批量同步历史，当前剪贴板同步和本地记录仍可用。",
+                            );
                         ui.checkbox(&mut self.config.sync.push_switch_on, "上传本机剪贴板");
                         ui.checkbox(&mut self.config.sync.pull_switch_on, "拉取远端剪贴板");
                         ui.checkbox(&mut self.config.sync.do_not_upload_when_cut, "剪切时不上传");
@@ -1298,7 +1021,10 @@ impl GuiApp {
             page_title(ui, "运行日志");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.logs.is_empty(), egui::Button::new("清空日志视图"))
+                    .add_enabled(
+                        !self.state.logs.is_empty(),
+                        egui::Button::new("清空日志视图"),
+                    )
                     .on_disabled_hover_text("当前没有日志")
                     .clicked()
                 {
@@ -1311,11 +1037,11 @@ impl GuiApp {
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                if self.logs.is_empty() {
+                if self.state.logs.is_empty() {
                     ui.add_space(16.0);
                     ui.colored_label(MUTED, "当前没有日志。新的运行事件会显示在这里。");
                 }
-                for line in &self.logs {
+                for line in &self.state.logs {
                     ui.monospace(line);
                 }
             });
@@ -1424,10 +1150,11 @@ fn form_text(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool)
     .labelled_by(label.id);
 }
 
-impl Feedback {
-    fn show(&self, ui: &mut egui::Ui) {
-        ui.colored_label(if self.error { DANGER } else { SUCCESS }, &self.text);
-    }
+fn show_feedback(ui: &mut egui::Ui, feedback: &Feedback) {
+    ui.colored_label(
+        if feedback.error { DANGER } else { SUCCESS },
+        &feedback.text,
+    );
 }
 
 fn server_type_label(kind: ServerType) -> &'static str {
@@ -1438,24 +1165,19 @@ fn server_type_label(kind: ServerType) -> &'static str {
     }
 }
 
-fn profile_label(kind: ProfileType) -> &'static str {
-    match kind {
-        ProfileType::Text => "文本",
-        ProfileType::Image => "图片",
-        ProfileType::File => "文件",
-        ProfileType::Group => "文件组",
-        ProfileType::Unknown => "未知类型",
-        ProfileType::None => "空剪贴板",
+fn status_color(status: Connection) -> egui::Color32 {
+    match status {
+        Connection::Ready | Connection::Realtime | Connection::BuiltIn => SUCCESS,
+        Connection::Connecting | Connection::Polling => WARNING,
+        Connection::Failed => DANGER,
+        Connection::Stopped => MUTED,
     }
 }
 
-fn command_label(command: EngineCommand) -> &'static str {
-    match command {
-        EngineCommand::PushClipboard => "上传本机剪贴板",
-        EngineCommand::PullRemote => "拉取远端剪贴板",
-        EngineCommand::SyncNow => "立即同步",
-        EngineCommand::SyncHistory => "同步历史",
-    }
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 fn confirmation(ctx: &egui::Context, title: &str, consequence: &str, action: &str) -> Option<bool> {
@@ -1507,36 +1229,6 @@ fn display_server(config: &ClientConfig) -> &str {
     }
 }
 
-fn make_tray_icon() -> Vec<u8> {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let index = (y * size + x) * 4;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let inside = dx * dx + dy * dy <= 14.0 * 14.0;
-            if inside {
-                rgba[index] = 37;
-                rgba[index + 1] = 99;
-                rgba[index + 2] = 235;
-                rgba[index + 3] = 255;
-            }
-            // 白色 S 形状
-            let s = (x > 10 && x < 22 && (y == 9 || y == 15 || y == 23))
-                || (x == 10 && y > 9 && y < 15)
-                || (x == 21 && y > 15 && y < 23);
-            if s {
-                rgba[index] = 255;
-                rgba[index + 1] = 255;
-                rgba[index + 2] = 255;
-                rgba[index + 3] = 255;
-            }
-        }
-    }
-    rgba
-}
-
 fn install_fonts(ctx: &egui::Context) {
     // 优先使用系统 TTF；TTC 在部分字体后端不可靠，因此不作为首选。
     let candidates = if cfg!(windows) {
@@ -1574,16 +1266,6 @@ fn install_fonts(ctx: &egui::Context) {
 
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.drain_messages();
-        if self.needs_history_refresh {
-            self.refresh_history();
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
-        if !self.tray_initialized {
-            self.install_tray();
-        }
-        self.poll_tray(ui.ctx());
-
         let bar = |padding| {
             egui::Frame::new()
                 .fill(PANEL)
@@ -1602,7 +1284,12 @@ impl eframe::App for GuiApp {
                 Tab::Overview => {
                     egui::ScrollArea::vertical().show(ui, |ui| self.ui_overview(ui));
                 }
-                Tab::History => self.ui_history(ui),
+                Tab::History => {
+                    if self.needs_history_refresh {
+                        self.refresh_history();
+                    }
+                    self.ui_history(ui);
+                }
                 Tab::Settings => self.ui_settings(ui),
                 Tab::Logs => self.ui_logs(ui),
             });
@@ -1610,7 +1297,11 @@ impl eframe::App for GuiApp {
             if let Some(confirmed) = confirmation(
                 ui.ctx(),
                 "删除这条历史记录",
-                "删除会同步给其他设备。可从已删除列表恢复。",
+                if self.config.sync.history_sync_on {
+                    "开启历史同步时，删除会同步给其他设备。可从已删除列表恢复。"
+                } else {
+                    "关闭历史同步时，仅删除本地记录。可从已删除列表恢复。"
+                },
                 "删除记录",
             ) {
                 if confirmed {
@@ -1633,7 +1324,7 @@ impl eframe::App for GuiApp {
                 "清空日志",
             ) {
                 if confirmed {
-                    self.logs.clear();
+                    self.action(DesktopAction::ClearLogs);
                 }
                 self.confirm_clear_logs = false;
             }
@@ -1644,21 +1335,55 @@ impl eframe::App for GuiApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
-        if !self.tray_initialized {
-            self.install_tray();
+        #[cfg(windows)]
+        loop {
+            match self.updates.try_recv() {
+                Ok(update) => {
+                    self.set_state(update.state);
+                    if update.focus {
+                        show_window(ctx);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.disconnected();
+                    break;
+                }
+            }
         }
-        self.poll_tray(ctx);
-        if ctx.input(|input| input.viewport().close_requested())
-            && !self.allow_close
-            && self.tray.is_some()
+        #[cfg(not(windows))]
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.controller.tick();
+            if self.state.revision != self.controller.state.revision {
+                self.set_state(self.controller.state.clone());
+            }
+            if !self.tray_initialized {
+                self.tray_initialized = true;
+                match DesktopTray::new() {
+                    Ok(tray) => self.tray = Some(tray),
+                    Err(error) => self.log(format!("无法创建系统托盘：{error:#}")),
+                }
+            }
+            if let Some(tray) = &self.tray {
+                for action in tray.actions() {
+                    match action {
+                        TrayAction::Show => show_window(ctx),
+                        TrayAction::Start => self.action(DesktopAction::Start),
+                        TrayAction::Stop => self.stop_sync(),
+                        TrayAction::Exit => {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            }
+            if ctx.input(|input| input.viewport().close_requested())
+                && !self.allow_close
+                && self.tray.is_some()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
         }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_sync();
-        self.tray = None;
     }
 }

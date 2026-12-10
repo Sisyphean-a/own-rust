@@ -40,6 +40,10 @@ struct EngineState {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    feature = "desktop-agent",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum EngineCommand {
     PushClipboard,
     PullRemote,
@@ -113,7 +117,7 @@ impl SyncEngine {
             state: EngineState::default(),
             events,
         };
-        if engine.capabilities.history_sync {
+        if engine.config.sync.history_sync_on && engine.capabilities.history_sync {
             engine
                 .sync_history()
                 .await
@@ -756,13 +760,17 @@ impl SyncEngine {
                 }
             }
             RemoteEvent::HistoryChanged(dto) => {
-                if let Err(error) = self.apply_remote_history(dto).await {
+                if self.config.sync.history_sync_on
+                    && let Err(error) = self.apply_remote_history(dto).await
+                {
                     tracing::warn!("应用远端历史变更失败: {error:#}");
                 }
             }
             RemoteEvent::Connected => {
                 self.emit(EngineEvent::Connected);
-                if let Err(error) = self.sync_history().await {
+                if self.config.sync.history_sync_on
+                    && let Err(error) = self.sync_history().await
+                {
                     tracing::warn!("连接恢复后同步历史失败: {error:#}");
                 }
                 if let Err(error) = self.pull_remote(false).await {
@@ -829,7 +837,7 @@ impl SyncEngine {
                         tracing::warn!("拉取远端 profile 失败: {error:#}");
                     }
                 }
-                _ = history_tick.tick() => {
+                _ = history_tick.tick(), if self.config.sync.history_sync_on => {
                     if let Err(error) = self.flush_dirty_history().await {
                         tracing::warn!("推送本地历史失败: {error:#}");
                     }
@@ -881,7 +889,9 @@ impl SyncEngine {
             EngineCommand::SyncNow => {
                 record("上传剪贴板", self.push_clipboard(true).await.err());
                 record("拉取剪贴板", self.pull_remote(false).await.err());
-                record("同步历史", self.sync_history().await.err());
+                if self.config.sync.history_sync_on {
+                    record("同步历史", self.sync_history().await.err());
+                }
             }
         }
         self.emit(EngineEvent::CommandFinished(if failures.is_empty() {

@@ -74,6 +74,7 @@ enum ConfigKey {
     SyncSwitch,
     PushSwitch,
     PullSwitch,
+    HistorySync,
     IgnoreCertificate,
     UseProxy,
     StartAtLogin,
@@ -185,18 +186,20 @@ async fn main() -> Result<()> {
             let mut engine = connect_engine(paths, config, no_proxy).await?;
             let pushed = engine.push_clipboard(true).await?;
             let pulled = engine.pull_remote(false).await?;
-            let records = engine.sync_history().await?;
+            let history = if engine.config().sync.history_sync_on {
+                format!("共同步 {} 条历史记录", engine.sync_history().await?)
+            } else {
+                "未同步历史记录".into()
+            };
             if let Some(id) = pushed {
                 println!("已推送 {id}");
             }
-            println!(
-                "{}；共同步 {records} 条历史记录",
-                if pulled {
-                    "已拉取远端内容"
-                } else {
-                    "远端内容未变化"
-                }
-            );
+            let current = if pulled {
+                "已拉取远端内容"
+            } else {
+                "远端内容未变化"
+            };
+            println!("{current}；{history}");
             Ok(())
         }
         Command::Status => status(paths, config, no_proxy).await,
@@ -392,6 +395,7 @@ fn apply_config(config: &mut ClientConfig, key: ConfigKey, value: &str) -> Resul
         ConfigKey::SyncSwitch => config.sync.sync_switch_on = parse_bool(value)?,
         ConfigKey::PushSwitch => config.sync.push_switch_on = parse_bool(value)?,
         ConfigKey::PullSwitch => config.sync.pull_switch_on = parse_bool(value)?,
+        ConfigKey::HistorySync => config.sync.history_sync_on = parse_bool(value)?,
         ConfigKey::IgnoreCertificate => config.sync.ignore_certificate_errors = parse_bool(value)?,
         ConfigKey::UseProxy => config.sync.use_system_proxy = parse_bool(value)?,
         ConfigKey::StartAtLogin => config.sync.start_at_login = parse_bool(value)?,

@@ -19,13 +19,16 @@ SyncClipboard 的 Rust 重写，作为 `own-rust` 单仓库中的一个独立项
 
 当前已包含系统托盘、开机启动、单实例和桌面通知；自动更新、全局快捷键/粘贴模拟和完整多语言界面尚未实现。
 
+Windows 上，`syncclipboard-agent.exe` 负责托盘和同步，关闭窗口只退出 GUI。点击托盘图标或选择「显示窗口」可重新打开；选择「退出程序」才会停止后台同步。运行时请将 `syncclipboard-gui.exe` 与 `syncclipboard-agent.exe` 放在同一目录。
+
 ## 构建
 
 ```bash
 cd syncclipboard
 cargo build --release --bins
-# 可选：桌面 GUI
-cargo build --release --features gui --bin syncclipboard-gui
+# 可选：Windows 桌面版，生成 GUI 和托盘后台
+cargo build --release --features gui --bin syncclipboard-gui --bin syncclipboard-agent
+# Linux / macOS 仅需要 --bin syncclipboard-gui
 ```
 
 产物：
@@ -33,6 +36,7 @@ cargo build --release --features gui --bin syncclipboard-gui
 - `syncclipboard-server`：独立服务端。
 - `syncclipboard`：命令行客户端 / 后台同步进程。
 - `syncclipboard-gui`：桌面 GUI（启用 `gui` feature 时）。
+- `syncclipboard-agent`：Windows 托盘后台；可单独用 `--features desktop-agent --bin syncclipboard-agent` 构建，不引入图形库。
 
 ## 服务端
 
@@ -106,6 +110,7 @@ syncclipboard config set <KEY> <VALUE>
 | `username` / `password` | Basic 凭证 |
 | `interval-seconds` | 轮询间隔 |
 | `sync-switch` / `push-switch` / `pull-switch` | `on` / `off` |
+| `history-sync` | `on` / `off`，控制自动同步历史记录；默认 `on` |
 | `ignore-certificate` | 忽略 HTTPS 证书错误 |
 | `use-proxy` | `on` 使用系统代理（回环地址自动直连） |
 | `start-at-login` | `on` 设置当前用户开机启动 |
@@ -141,7 +146,7 @@ syncclipboard history delete Text-<HASH>
 syncclipboard history sync
 ```
 
-本地修改先写入本地库并标记为待推送；`run` 会周期推送，`history sync` 可立即双向同步。
+本地修改先写入本地库并标记为待推送。只需要同步当前剪贴板时，在 GUI 的「设置 → 同步偏好」关闭「自动同步历史记录」，或运行 `syncclipboard config set history-sync off`，再重启同步。这样不会批量拉取历史或自动推送历史修改，不影响文本、图片和文件的当前剪贴板同步。当前内容仍可能生成兼容传输所需的记录，已有历史不会删除；如需手动同步历史，仍可运行 `syncclipboard history sync`。
 
 ## 数据目录
 

@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use syncclipboard::client::clipboard::{Clipboard, ClipboardSnapshot, ClipboardWrite};
 use syncclipboard::client::config::{AppPaths, ClientConfig};
 use syncclipboard::client::history::ClientHistoryStore;
+use syncclipboard::client::signalr::RemoteEvent;
 use syncclipboard::client::sync::{ConnectOptions, EngineCommand, EngineEvent, SyncEngine};
 use syncclipboard::core::hash;
 use syncclipboard::core::model::{HistoryQueryDto, ProfileType};
@@ -90,6 +91,14 @@ struct Peer {
 }
 
 async fn peer(server: &common::TestServer, snapshot: ClipboardSnapshot) -> Peer {
+    peer_with_history(server, snapshot, true).await
+}
+
+async fn peer_with_history(
+    server: &common::TestServer,
+    snapshot: ClipboardSnapshot,
+    history_sync_on: bool,
+) -> Peer {
     let temp = tempfile::tempdir().unwrap();
     let paths = AppPaths::resolve(Some(temp.path().join("appdata"))).unwrap();
     let mut config = ClientConfig::default();
@@ -97,6 +106,7 @@ async fn peer(server: &common::TestServer, snapshot: ClipboardSnapshot) -> Peer 
     config.server.user_name = server.username.clone();
     config.server.password = server.password.clone();
     config.sync.use_system_proxy = false;
+    config.sync.history_sync_on = history_sync_on;
     let clipboard = FakeClipboard::new(snapshot);
     let engine = SyncEngine::connect(ConnectOptions {
         paths,
@@ -113,6 +123,49 @@ async fn peer(server: &common::TestServer, snapshot: ClipboardSnapshot) -> Peer 
         history,
         _temp: temp,
     }
+}
+
+#[tokio::test]
+async fn current_clipboard_sync_does_not_import_unrelated_history() {
+    let server = common::start_server().await;
+    let mut sender = peer(&server, ClipboardSnapshot::Text("不再是当前剪贴板".into())).await;
+    let old_id = sender.engine.push_clipboard(true).await.unwrap().unwrap();
+    let (_, old_hash) = old_id.split_once('-').unwrap();
+    let old = sender
+        .history
+        .get(ProfileType::Text, old_hash)
+        .unwrap()
+        .unwrap();
+    let file = sender._temp.path().join("sample.txt");
+    std::fs::write(&file, b"current clipboard attachment").unwrap();
+    sender.clipboard.set(ClipboardSnapshot::Files(vec![file]));
+    sender.engine.push_clipboard(true).await.unwrap().unwrap();
+
+    let mut receiver = peer_with_history(&server, ClipboardSnapshot::Empty, false).await;
+    assert!(receiver.history.all().unwrap().is_empty());
+    receiver.engine.handle_event(RemoteEvent::Connected).await;
+    receiver
+        .engine
+        .handle_event(RemoteEvent::HistoryChanged(old.to_dto()))
+        .await;
+    let files = receiver.clipboard.files();
+    assert_eq!(
+        std::fs::read(&files[0]).unwrap(),
+        b"current clipboard attachment"
+    );
+    assert!(
+        receiver
+            .history
+            .get(ProfileType::Text, old_hash)
+            .unwrap()
+            .is_none()
+    );
+
+    let reply = ClipboardSnapshot::Text("从仅同步当前剪贴板的客户端上传".into());
+    receiver.clipboard.set(reply.clone());
+    receiver.engine.push_clipboard(true).await.unwrap().unwrap();
+    assert!(sender.engine.pull_remote(false).await.unwrap());
+    assert_eq!(sender.clipboard.snapshot(), reply);
 }
 
 #[tokio::test]

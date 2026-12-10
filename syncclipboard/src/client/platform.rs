@@ -54,7 +54,11 @@ pub fn set_autostart(enabled: bool, data_dir: &Path) -> Result<()> {
     let mut arguments = Vec::new();
     if executable
         .file_name()
-        .map(|name| !name.to_string_lossy().to_ascii_lowercase().contains("gui"))
+        .map(|name| {
+            let name = name.to_string_lossy();
+            !name.to_ascii_lowercase().contains("gui")
+                && !name.eq_ignore_ascii_case("syncclipboard-agent.exe")
+        })
         .unwrap_or(true)
     {
         arguments.push("run".to_string());
@@ -164,6 +168,13 @@ fn autostart_executable() -> Result<PathBuf> {
         "syncclipboard-gui"
     };
     if let Some(parent) = current.parent() {
+        #[cfg(windows)]
+        {
+            let agent = parent.join("syncclipboard-agent.exe");
+            if agent.is_file() {
+                return Ok(agent);
+            }
+        }
         let gui = parent.join(gui_name);
         if gui.is_file() {
             return Ok(gui);

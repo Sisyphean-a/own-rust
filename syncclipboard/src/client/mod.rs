@@ -3,6 +3,8 @@
 pub mod api;
 pub mod clipboard;
 pub mod config;
+#[cfg(feature = "desktop-agent")]
+pub mod desktop;
 pub mod history;
 pub mod notify;
 pub mod platform;

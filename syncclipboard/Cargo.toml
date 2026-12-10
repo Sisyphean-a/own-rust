@@ -24,8 +24,14 @@ name = "syncclipboard-gui"
 path = "src/bin/syncclipboard-gui.rs"
 required-features = ["gui"]
 
+[[bin]]
+name = "syncclipboard-agent"
+path = "src/bin/syncclipboard-agent.rs"
+required-features = ["desktop-agent"]
+
 [features]
-gui = ["dep:eframe", "dep:tray-icon"]
+gui = ["dep:eframe", "desktop-agent"]
+desktop-agent = ["dep:tray-icon"]
 
 [dependencies]
 anyhow = "1"
