@@ -91,6 +91,7 @@ impl DesktopState {
 pub enum DesktopAction {
     Start,
     Stop,
+    Restart,
     Command(EngineCommand),
     ClearLogs,
     Log(String),
@@ -125,10 +126,7 @@ impl DesktopController {
             rx,
             state: DesktopState::default(),
             pending: None,
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .build()?,
+            runtime: Self::build_runtime()?,
             command_tx: None,
             engine_task: None,
         };
@@ -152,6 +150,16 @@ impl DesktopController {
                 }
             },
             DesktopAction::Stop => self.stop(),
+            DesktopAction::Restart => match ClientConfig::load(&self.paths).and_then(|config| {
+                config.validate()?;
+                Ok(config)
+            }) {
+                Ok(config) => self.restart(config),
+                Err(error) => {
+                    self.stop();
+                    self.failed("无法重启同步，请检查设置或查看日志。", &error.to_string());
+                }
+            },
             DesktopAction::Command(command) => self.send_command(command),
             DesktopAction::ClearLogs => self.state.logs.clear(),
             DesktopAction::Log(message) => self.log(message),
@@ -167,6 +175,27 @@ impl DesktopController {
         if self.state.logs.len() > 500 {
             self.state.logs.pop_front();
         }
+    }
+
+    /// 彻底重启：关闭旧引擎、重建运行时，再按磁盘配置重新连接。
+    fn restart(&mut self, config: ClientConfig) {
+        self.stop();
+        match Self::build_runtime() {
+            Ok(runtime) => self.runtime = runtime,
+            Err(error) => {
+                self.failed("无法重启同步，请检查设置或查看日志。", &error.to_string());
+                return;
+            }
+        }
+        self.log("正在彻底重启同步");
+        self.start(config);
+    }
+
+    fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
     }
 
     fn start(&mut self, config: ClientConfig) {

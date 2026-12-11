@@ -69,6 +69,11 @@ pub(super) fn write(content: &ClipboardWrite) -> Result<()> {
             Ok(())
         }
         ClipboardWrite::Files(files) => write_files(files),
+        ClipboardWrite::FilesWithImage { files, image } => {
+            let mut formats = vec![(CF_HDROP_FORMAT, build_dropfiles_payload(files))];
+            append_image_formats(&mut formats, image)?;
+            replace_clipboard(&formats)
+        }
         ClipboardWrite::Empty => Ok(()),
     }
 }
@@ -165,26 +170,33 @@ fn write_tagged(
                 .flat_map(u16::to_le_bytes)
                 .collect(),
         )),
-        ClipboardWrite::ImagePng(bytes) => {
-            let image = image::load_from_memory(bytes)
-                .context("无法解码剪贴板图片")?
-                .into_rgba8();
-            let png = if image::guess_format(bytes)? == image::ImageFormat::Png {
-                bytes.clone()
-            } else {
-                let mut png = std::io::Cursor::new(Vec::new());
-                image.write_to(&mut png, image::ImageFormat::Png)?;
-                png.into_inner()
-            };
-            formats.push((registered_format(w!("PNG"))?, png));
-            formats.push((17, dib_v5(image)?)); // CF_DIBV5
-        }
+        ClipboardWrite::ImagePng(bytes) => append_image_formats(&mut formats, bytes)?,
         ClipboardWrite::Files(files) if !files.is_empty() => {
             formats.push((CF_HDROP_FORMAT, build_dropfiles_payload(files)));
+        }
+        ClipboardWrite::FilesWithImage { files, image } => {
+            formats.push((CF_HDROP_FORMAT, build_dropfiles_payload(files)));
+            append_image_formats(&mut formats, image)?;
         }
         _ => return Ok(()),
     }
     replace_clipboard(&formats)
+}
+
+fn append_image_formats(formats: &mut Vec<(u32, Vec<u8>)>, bytes: &[u8]) -> Result<()> {
+    let image = image::load_from_memory(bytes)
+        .context("无法解码剪贴板图片")?
+        .into_rgba8();
+    let png = if image::guess_format(bytes)? == image::ImageFormat::Png {
+        bytes.to_vec()
+    } else {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png)?;
+        png.into_inner()
+    };
+    formats.push((registered_format(w!("PNG"))?, png));
+    formats.push((17, dib_v5(image)?)); // CF_DIBV5
+    Ok(())
 }
 
 fn dib_v5(image: image::RgbaImage) -> Result<Vec<u8>> {

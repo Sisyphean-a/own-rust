@@ -10,6 +10,22 @@ use crate::core::profile::{Profile, working_dir};
 
 use super::{ClientHistoryStore, LocalRecord};
 
+fn remote_is_unchanged(existing: &LocalRecord, dto: &HistoryRecordDto) -> bool {
+    existing.profile_type == dto.profile_type
+        && existing.hash.eq_ignore_ascii_case(&dto.hash)
+        && existing.text == dto.text
+        && existing.size == dto.size
+        && existing.create_time == dto.create_time
+        && existing.last_modified == dto.last_modified
+        && existing.last_accessed == dto.last_accessed
+        && existing.starred == dto.starred
+        && existing.pinned == dto.pinned
+        && existing.tags == dto.tags
+        && existing.title == dto.title
+        && existing.version == dto.version
+        && existing.is_deleted == dto.is_deleted
+}
+
 impl ClientHistoryStore {
     pub fn upsert_remote(&self, dto: &HistoryRecordDto) -> Result<Option<LocalRecord>> {
         let existing = self.get(dto.profile_type, &dto.hash)?;
@@ -39,6 +55,10 @@ impl ClientHistoryStore {
 
         if existing.dirty {
             // 本地有未推送的改动，等待推送后用服务端结果覆盖。
+            return Ok(Some(existing));
+        }
+        if remote_is_unchanged(&existing, dto) {
+            // 全量同步会反复看到相同记录，避免无意义地重写本地库。
             return Ok(Some(existing));
         }
         if !should_update(

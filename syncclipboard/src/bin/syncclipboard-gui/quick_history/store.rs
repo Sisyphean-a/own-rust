@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -7,19 +7,21 @@ use image::{ImageEncoder, RgbaImage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, blob::Blob, params};
 use sha2::{Digest, Sha256};
 use syncclipboard::client::clipboard::{ClipboardSnapshot, ClipboardWrite};
+use syncclipboard::core::hash::is_image_extension;
 
 const MAX_ENTRIES: usize = 100;
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_IMAGE_PIXELS: usize = 16_777_216;
+pub(super) const MAX_IMAGE_PIXELS: usize = 16_777_216;
 
 pub(super) struct Store(Connection);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Text = 1,
     Image = 2,
     Files = 3,
+    Folder = 4,
 }
 
 impl Kind {
@@ -28,6 +30,7 @@ impl Kind {
             Self::Text => "文本",
             Self::Image => "图片",
             Self::Files => "文件",
+            Self::Folder => "文件夹",
         }
     }
 }
@@ -40,6 +43,7 @@ impl TryFrom<i64> for Kind {
             1 => Ok(Self::Text),
             2 => Ok(Self::Image),
             3 => Ok(Self::Files),
+            4 => Ok(Self::Folder),
             _ => bail!("剪贴板条目类型无效：{value}"),
         }
     }
@@ -49,6 +53,13 @@ pub(super) struct Entry {
     pub id: i64,
     pub kind: Kind,
     pub summary: String,
+    /// 单文件且扩展名可预览的图片；保留文件类型以继续按文件粘贴。
+    pub image_file: bool,
+}
+
+pub(super) enum PreviewInput<'a> {
+    Png(Blob<'a>),
+    File(PathBuf),
 }
 
 impl Store {
@@ -70,6 +81,7 @@ impl Store {
                  recency INTEGER NOT NULL
              );",
         )?;
+        upgrade_folder_kinds(&db)?;
         Ok(Self(db))
     }
 
@@ -121,7 +133,12 @@ impl Store {
                 } else {
                     name
                 };
-                (Kind::Files, summary, serde_json::to_vec(&files)?)
+                let kind = if files.len() == 1 && files[0].is_dir() {
+                    Kind::Folder
+                } else {
+                    Kind::Files
+                };
+                (kind, summary, serde_json::to_vec(&files)?)
             }
         };
         if payload.len() > MAX_ENTRY_BYTES {
@@ -167,6 +184,32 @@ impl Store {
         Ok(self.0.blob_open("main", "clips", "payload", id, true)?)
     }
 
+    /// 预览来源：剪贴板图片直接读历史库，图片文件按路径读取。
+    pub(super) fn preview_input(&self, id: i64) -> Result<PreviewInput<'_>> {
+        let kind: i64 = self
+            .0
+            .query_row("SELECT kind FROM clips WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })?;
+        match Kind::try_from(kind)? {
+            Kind::Image => Ok(PreviewInput::Png(self.payload(id)?)),
+            Kind::Files => {
+                let payload = self.payload(id)?;
+                let paths: Vec<PathBuf> = serde_json::from_reader(payload)?;
+                let path = paths
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("条目没有文件路径"))?;
+                let name = path.to_string_lossy();
+                if !is_image_extension(&name) {
+                    bail!("不是可预览的图片文件");
+                }
+                Ok(PreviewInput::File(path))
+            }
+            other => bail!("{}不提供图片预览", other.label()),
+        }
+    }
+
     pub fn text_preview(&self, id: i64, kind: Kind) -> Result<String> {
         match kind {
             Kind::Text => {
@@ -180,9 +223,11 @@ impl Store {
                     .take(CHARACTERS)
                     .collect())
             }
-            Kind::Files => {
-                let ClipboardWrite::Files(paths) = self.content(id)? else {
-                    bail!("剪贴板条目不是文件");
+            Kind::Files | Kind::Folder => {
+                let paths = match self.content(id)? {
+                    ClipboardWrite::Files(paths) => paths,
+                    ClipboardWrite::FilesWithImage { files, .. } => files,
+                    _ => bail!("剪贴板条目不是文件"),
                 };
                 let mut text = paths
                     .iter()
@@ -207,27 +252,58 @@ impl Store {
 
     pub fn entries(&self, query: &str) -> Result<Vec<Entry>> {
         let query = query.trim().to_lowercase();
-        let mut statement = self.0.prepare_cached(
-            "SELECT clips.id, kind, summary,
-                 CASE WHEN ?1 <> '' AND kind IN (1, 3) THEN CAST(payload AS TEXT) END
-             FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
-             ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC",
-        )?;
-        let mut rows = statement.query([&query])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            let kind = Kind::try_from(row.get::<_, i64>(1)?)?;
-            let summary: String = row.get(2)?;
-            let body = row.get_ref(3)?.as_str_or_null()?;
-            if query.is_empty() || matches_query(&query, &summary, kind, body)? {
-                result.push(Entry {
-                    id: row.get(0)?,
-                    kind,
-                    summary,
-                });
+        // 先只读取摘要与类型；正文载荷只在摘要未命中时按需读取，
+        // 避免每次输入都把所有文本/文件路径载荷复制到内存。
+        let mut entries: Vec<Option<Entry>> = Vec::new();
+        let mut pending: Vec<(usize, i64, Kind, String, bool)> = Vec::new();
+        {
+            let mut statement = self.0.prepare_cached(
+                "SELECT clips.id, kind, summary,
+                        CASE WHEN kind = 3 THEN CAST(payload AS TEXT) END
+                 FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
+                 ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let kind = Kind::try_from(row.get::<_, i64>(1)?)?;
+                let summary: String = row.get(2)?;
+                let files: Option<String> = row.get(3)?;
+                let image_file = files
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+                    .is_some_and(|paths| paths.len() == 1 && is_image_extension(&paths[0]));
+                let slot = entries.len();
+                if query.is_empty() || summary_matches(&query, &summary, kind) {
+                    entries.push(Some(Entry {
+                        id,
+                        kind,
+                        summary,
+                        image_file,
+                    }));
+                } else if !matches!(kind, Kind::Image) {
+                    entries.push(None);
+                    pending.push((slot, id, kind, summary, image_file));
+                }
             }
         }
-        Ok(result)
+        if !pending.is_empty() {
+            let mut statement = self
+                .0
+                .prepare_cached("SELECT CAST(payload AS TEXT) FROM clips WHERE id = ?1")?;
+            for (slot, id, kind, summary, image_file) in pending {
+                let body: String = statement.query_row([id], |row| row.get(0))?;
+                if matches_body(&query, kind, &body)? {
+                    entries[slot] = Some(Entry {
+                        id,
+                        kind,
+                        summary,
+                        image_file,
+                    });
+                }
+            }
+        }
+        Ok(entries.into_iter().flatten().collect())
     }
 
     pub fn content(&self, id: i64) -> Result<ClipboardWrite> {
@@ -243,9 +319,61 @@ impl Store {
         match Kind::try_from(record.0)? {
             Kind::Text => Ok(ClipboardWrite::Text(String::from_utf8(record.1)?)),
             Kind::Image => Ok(ClipboardWrite::ImagePng(record.1)),
-            Kind::Files => Ok(ClipboardWrite::Files(serde_json::from_slice(&record.1)?)),
+            Kind::Files => {
+                let paths: Vec<PathBuf> = serde_json::from_slice(&record.1)?;
+                if paths.len() == 1 {
+                    let path = &paths[0];
+                    let name = path.to_string_lossy();
+                    if is_image_extension(&name)
+                        && std::fs::metadata(path)
+                            .is_ok_and(|metadata| metadata.len() <= MAX_ENTRY_BYTES as u64)
+                        && let Ok(image) = std::fs::read(path)
+                    {
+                        return Ok(ClipboardWrite::FilesWithImage {
+                            files: paths,
+                            image,
+                        });
+                    }
+                }
+                Ok(ClipboardWrite::Files(paths))
+            }
+            Kind::Folder => Ok(ClipboardWrite::Files(serde_json::from_slice(&record.1)?)),
         }
     }
+}
+
+/// 旧库只有“文件”类型；把指向仍存在目录的条目一次升级为文件夹。
+fn upgrade_folder_kinds(db: &Connection) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let upgrades = {
+        let mut statement =
+            db.prepare("SELECT id, CAST(payload AS TEXT) FROM clips WHERE kind = 3")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut upgrades = Vec::new();
+        for row in rows {
+            let (id, payload) = row?;
+            let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&payload) else {
+                continue;
+            };
+            if paths.len() == 1 && paths[0].is_dir() {
+                upgrades.push(id);
+            }
+        }
+        upgrades
+    };
+    for id in upgrades {
+        db.execute(
+            "UPDATE clips SET kind = ?1 WHERE id = ?2",
+            params![Kind::Folder as i64, id],
+        )?;
+    }
+    db.pragma_update(None, "user_version", 1)?;
+    Ok(())
 }
 
 fn touch(db: &Connection, id: i64) -> Result<()> {
@@ -260,18 +388,26 @@ fn touch(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-fn matches_query(query: &str, summary: &str, kind: Kind, body: Option<&str>) -> Result<bool> {
-    if summary.to_lowercase().contains(query) || kind.label().contains(query) {
-        return Ok(true);
-    }
-    match (kind, body) {
-        (Kind::Text, Some(text)) => Ok(text.to_lowercase().contains(query)),
-        (Kind::Files, Some(paths)) => {
-            let paths: Vec<String> = serde_json::from_str(paths)?;
-            Ok(paths.iter().any(|path| path.to_lowercase().contains(query)))
+fn summary_matches(query: &str, summary: &str, kind: Kind) -> bool {
+    contains_case_insensitive(summary, query) || kind.label().contains(query)
+}
+
+fn matches_body(query: &str, kind: Kind, body: &str) -> Result<bool> {
+    match kind {
+        Kind::Text => Ok(contains_case_insensitive(body, query)),
+        Kind::Files | Kind::Folder => {
+            let paths: Vec<String> = serde_json::from_str(body)?;
+            Ok(paths
+                .iter()
+                .any(|path| contains_case_insensitive(path, query)))
         }
-        _ => Ok(false),
+        Kind::Image => Ok(false),
     }
+}
+
+/// 未折叠文本先做精确匹配；只有大小写不同时才分配小写副本。
+fn contains_case_insensitive(haystack: &str, folded: &str) -> bool {
+    haystack.contains(folded) || haystack.to_lowercase().contains(folded)
 }
 
 #[cfg(test)]
@@ -365,6 +501,71 @@ mod tests {
         assert_eq!(entries[0].summary, format!("clip-{MAX_ENTRIES:03}"));
         assert_eq!(entries[1].summary, "clip-000");
         assert!(store.entries("clip-001")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn detects_image_files_without_changing_paste_semantics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("shot.png");
+        std::fs::write(&image, [0u8; 8])?;
+        let mut store = Store::open(&dir.path().join("local.db"))?;
+        store.record(ClipboardSnapshot::Files(vec![image.clone()]))?;
+        let entry = store.entries("")?.remove(0);
+        assert_eq!(entry.kind, Kind::Files);
+        assert!(entry.image_file);
+        match store.content(entry.id)? {
+            ClipboardWrite::FilesWithImage {
+                files,
+                image: bytes,
+            } => {
+                assert_eq!(files, vec![image.clone()]);
+                assert_eq!(bytes, vec![0u8; 8]);
+            }
+            _ => bail!("图片文件应以文件+图片形式回贴"),
+        }
+        match store.preview_input(entry.id)? {
+            PreviewInput::File(path) => assert_eq!(path, image),
+            PreviewInput::Png(_) => bail!("图片文件不应当作内嵌 PNG"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn records_directories_as_folders_and_upgrades_old_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("资料");
+        std::fs::create_dir(&folder)?;
+        let path = dir.path().join("local.db");
+
+        let mut store = Store::open(&path)?;
+        store.record(ClipboardSnapshot::Files(vec![folder.clone()]))?;
+        let entries = store.entries("")?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, Kind::Folder);
+        assert_eq!(entries[0].summary, "资料");
+        assert_eq!(
+            store.content(entries[0].id)?,
+            ClipboardWrite::Files(vec![folder.clone()])
+        );
+        assert_eq!(store.entries("文件夹")?[0].id, entries[0].id);
+        drop(store);
+
+        // 模拟旧库：同一目录被记录为 Files，且迁移版本未推进。
+        let connection = Connection::open(&path)?;
+        connection.execute("DELETE FROM clip_recency", [])?;
+        connection.execute("DELETE FROM clips", [])?;
+        connection.execute(
+            "INSERT INTO clips (digest, kind, summary, payload) VALUES (X'01', 3, '资料', ?1)",
+            [serde_json::to_vec(&vec![folder])?],
+        )?;
+        connection.pragma_update(None, "user_version", 0)?;
+        drop(connection);
+
+        let store = Store::open(&path)?;
+        let entries = store.entries("")?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, Kind::Folder);
         Ok(())
     }
 }

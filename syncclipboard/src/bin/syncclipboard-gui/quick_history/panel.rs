@@ -1,10 +1,12 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -19,6 +21,9 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, ReleaseCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU,
     VK_RETURN, VK_UP,
+};
+use windows::Win32::UI::Shell::{
+    SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -171,6 +176,7 @@ pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
             version: 0,
             checked: Instant::now(),
             query: String::new(),
+            icons: RefCell::new(HashMap::new()),
             font: HFONT::default(),
             hover: None,
             detail: None,
@@ -334,6 +340,7 @@ struct Panel {
     query: String,
     entries: Vec<Entry>,
     thumbnails: Thumbnails,
+    icons: RefCell<HashMap<String, HICON>>,
     font: HFONT,
     hover: Option<(i64, Instant)>,
     detail: Option<Detail>,
@@ -632,7 +639,7 @@ impl Panel {
             .iter()
             .skip(top)
             .take(count + 1)
-            .filter(|entry| entry.kind == Kind::Image)
+            .filter(|entry| entry.kind == Kind::Image || entry.image_file)
             .map(|entry| entry.id)
             .collect();
         if self.thumbnails.refresh(visible)? {
@@ -683,7 +690,7 @@ impl Panel {
             self.clear_hover();
             return;
         }
-        let (id, kind) = (entry.id, entry.kind);
+        let (id, kind, image_file) = (entry.id, entry.kind, entry.image_file);
         let now = Instant::now();
         if !self.hover.is_some_and(|(current, _)| current == id) {
             self.clear_hover();
@@ -692,15 +699,15 @@ impl Panel {
             && self
                 .hover
                 .is_some_and(|(_, since)| now - since >= Duration::from_millis(475))
-            && let Err(error) = self.open_detail(id, kind, cursor)
+            && let Err(error) = self.open_detail(id, kind, image_file, cursor)
         {
             self.error(error);
         }
     }
 
-    fn open_detail(&mut self, id: i64, kind: Kind, cursor: POINT) -> Result<()> {
+    fn open_detail(&mut self, id: i64, kind: Kind, image_file: bool, cursor: POINT) -> Result<()> {
         let work = work_area(cursor)?;
-        let content = if kind == Kind::Image {
+        let content = if kind == Kind::Image || image_file {
             let padding = self.detail_padding();
             let limit = [
                 (work.right - work.left - padding).max(1) as usize,
@@ -866,23 +873,37 @@ impl Panel {
             rgb(218, 218, 218),
         );
         let mut left = gutter + pad(9);
-        if let Some(Ok(image)) = self.thumbnails.get(entry.id) {
-            draw_image(
-                dc,
-                RECT {
-                    left,
-                    right: left + pad(55),
-                    top: rect.top + pad(4),
-                    bottom: rect.bottom - pad(4),
-                },
-                image,
-            );
+        let icon_extent = px(self.main, 16);
+        let icon_column = icon_extent + pad(10);
+        if entry.kind == Kind::Image || entry.image_file {
+            if let Some(Ok(image)) = self.thumbnails.get(entry.id) {
+                draw_image(
+                    dc,
+                    RECT {
+                        left,
+                        right: left + pad(55),
+                        top: rect.top + pad(4),
+                        bottom: rect.bottom - pad(4),
+                    },
+                    image,
+                );
+            } else {
+                // 缩略图加载中或失败时用图片类型图标兜底。
+                let slot = pad(55);
+                let top = rect.top + ((rect.bottom - rect.top - icon_extent) / 2).max(0);
+                self.draw_icon(dc, entry, left + (slot - icon_extent) / 2, top, icon_extent);
+            }
+            // 缩略图未就绪时也保留列宽，避免文本左右跳动。
             left += pad(63);
+        } else if matches!(entry.kind, Kind::Files | Kind::Folder) {
+            let top = rect.top + ((rect.bottom - rect.top - icon_extent) / 2).max(0);
+            self.draw_icon(dc, entry, left, top, icon_extent);
+            left += icon_column;
         }
         draw_text(
             dc,
             self.font,
-            &row_label(entry),
+            &draw_label(entry),
             RECT {
                 left,
                 right: rect.right - pad(9),
@@ -902,6 +923,37 @@ impl Panel {
     fn dismiss(&self) {
         let _ = unsafe { PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
+
+    fn icon_for(&self, entry: &Entry) -> Option<HICON> {
+        let (key, name, directory) = match entry.kind {
+            Kind::Folder => (String::from("dir:"), String::from("folder"), true),
+            Kind::Files => {
+                let extension = Path::new(&entry.summary)
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .map(|value| value.to_ascii_lowercase())
+                    .unwrap_or_default();
+                (format!("ext:{extension}"), entry.summary.clone(), false)
+            }
+            Kind::Image => (String::from("image:"), String::from("picture.png"), false),
+            Kind::Text => return None,
+        };
+        let mut icons = self.icons.borrow_mut();
+        if let Some(icon) = icons.get(&key) {
+            return Some(*icon);
+        }
+        let icon = load_shell_icon(&name, directory);
+        if let Some(icon) = icon {
+            icons.insert(key, icon);
+        }
+        icon
+    }
+
+    fn draw_icon(&self, dc: HDC, entry: &Entry, left: i32, top: i32, extent: i32) {
+        if let Some(icon) = self.icon_for(entry) {
+            let _ = unsafe { DrawIconEx(dc, left, top, icon, extent, extent, 0, None, DI_NORMAL) };
+        }
+    }
 }
 
 impl Drop for Panel {
@@ -909,7 +961,30 @@ impl Drop for Panel {
         if !self.font.is_invalid() {
             let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
         }
+        for (_, icon) in self.icons.get_mut().drain() {
+            let _ = unsafe { DestroyIcon(icon) };
+        }
     }
+}
+
+fn load_shell_icon(name: &str, directory: bool) -> Option<HICON> {
+    let mut info = SHFILEINFOW::default();
+    let name = HSTRING::from(if name.is_empty() { "file" } else { name });
+    let attributes = if directory {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let result = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(name.as_ptr()),
+            attributes,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    (result != 0 && !info.hIcon.is_invalid()).then_some(info.hIcon)
 }
 
 fn child(parent: HWND, class: PCWSTR, title: PCWSTR, id: u16, style: WINDOW_STYLE) -> Result<HWND> {
@@ -950,6 +1025,14 @@ fn row_label(entry: &Entry) -> String {
         Kind::Text if entry.summary.is_empty() => "（空白文本）".into(),
         Kind::Text => entry.summary.clone(),
         _ => format!("{}  {}", entry.kind.label(), entry.summary),
+    }
+}
+
+/// 视觉上由图标/缩略图表达类型，只保留内容摘要。
+fn draw_label(entry: &Entry) -> String {
+    match entry.kind {
+        Kind::Text if entry.summary.is_empty() => "（空白文本）".into(),
+        _ => entry.summary.clone(),
     }
 }
 

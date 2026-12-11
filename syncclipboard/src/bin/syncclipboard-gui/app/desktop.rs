@@ -100,6 +100,10 @@ impl DesktopSession {
         self.action(DesktopAction::Stop);
     }
 
+    pub(super) fn restart_sync(&mut self) {
+        self.action(DesktopAction::Restart);
+    }
+
     pub(super) fn running(&self) -> bool {
         self.state.running
     }
@@ -142,20 +146,44 @@ impl DesktopSession {
             if !self.tray_initialized {
                 self.tray_initialized = true;
                 match DesktopTray::new() {
-                    Ok(tray) => self.tray = Some(tray),
+                    Ok(mut tray) => {
+                        if let Err(error) = tray.sync_state(self.state.running) {
+                            self.log(format!("无法更新托盘菜单：{error:#}"));
+                        }
+                        self.tray = Some(tray);
+                    }
                     Err(error) => self.log(format!("无法创建系统托盘：{error:#}")),
                 }
             }
-            if let Some(tray) = &self.tray {
-                for action in tray.actions() {
-                    match action {
-                        TrayAction::Show => show_window(ctx),
-                        TrayAction::Start => self.action(DesktopAction::Start),
-                        TrayAction::Stop => self.stop_sync(),
-                        TrayAction::Exit => {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            let running = self.state.running;
+            let mut tray_error = None;
+            if let Some(tray) = &mut self.tray {
+                if let Err(error) = tray.sync_state(running) {
+                    tray_error = Some(error);
+                }
+            }
+            if let Some(error) = tray_error {
+                self.log(format!("无法更新托盘菜单：{error:#}"));
+            }
+            let actions = self
+                .tray
+                .as_ref()
+                .map(|tray| tray.actions())
+                .unwrap_or_default();
+            for action in actions {
+                match action {
+                    TrayAction::Show => show_window(ctx),
+                    TrayAction::Toggle => {
+                        if self.state.running {
+                            self.stop_sync();
+                        } else {
+                            self.action(DesktopAction::Start);
                         }
+                    }
+                    TrayAction::Restart => self.action(DesktopAction::Restart),
+                    TrayAction::Exit => {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
             }

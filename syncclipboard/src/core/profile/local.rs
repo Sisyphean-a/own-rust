@@ -17,7 +17,42 @@ pub struct LocalizedData {
 }
 
 impl Profile {
+    /// 已由当前 profile 计算且依赖字段完整的哈希；可跳过重复读取内容。
+    ///
+    /// 哈希在构造或 `ensure_hash` 时按内容计算，后续 `to_dto`、`persist`
+    /// 与上传准备属于同一份快照，不需要重新读取文件。内容完整性仍由
+    /// `is_local_data_valid` 与 `prepare_transfer_data` 校验。
+    fn settled_hash(&self) -> Option<&str> {
+        match self {
+            Self::Text(profile) => {
+                let hash = profile.hash.as_deref()?;
+                profile.size?;
+                if profile.has_data
+                    && profile.full_text.is_none()
+                    && profile.transfer_data_hash.is_none()
+                {
+                    return None;
+                }
+                Some(hash)
+            }
+            Self::File(profile) | Self::Image(profile) => {
+                let hash = profile.hash.as_deref()?;
+                profile.content_hash.as_ref()?;
+                profile.size?;
+                Some(hash)
+            }
+            Self::Group(profile) => {
+                let hash = profile.hash.as_deref()?;
+                profile.size?;
+                Some(hash)
+            }
+        }
+    }
+
     pub async fn ensure_hash(&mut self) -> Result<String> {
+        if let Some(hash) = self.settled_hash() {
+            return Ok(hash.to_string());
+        }
         match self {
             Self::Text(profile) => {
                 if let Some(full_text) = &profile.full_text {

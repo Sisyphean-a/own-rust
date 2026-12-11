@@ -54,6 +54,7 @@ impl ClientHistoryStore {
                 UNIQUE(Type, Hash)
             );
             CREATE INDEX IF NOT EXISTS IX_LocalHistory_CreateTime ON LocalHistory(CreateTime, ID);
+            CREATE INDEX IF NOT EXISTS IX_LocalHistory_LastAccessed ON LocalHistory(LastAccessed, ID);
             "#,
         )?;
         Ok(Self {
@@ -234,7 +235,9 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{HistoryQueryDto, HistoryRecordDto, HistoryRecordUpdateDto};
+    use crate::core::model::{
+        HistoryQueryDto, HistoryRecordDto, HistoryRecordUpdateDto, ProfileTypeFilter,
+    };
 
     #[test]
     fn upsert_and_merge_remote() {
@@ -305,5 +308,69 @@ mod tests {
         let records = store.list(&query).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].text, "alpha");
+    }
+
+    #[test]
+    fn list_pages_and_filters_in_sql() {
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            ClientHistoryStore::open(temp.path().join("history.db"), temp.path().join("history"))
+                .unwrap();
+        for index in 0..55u32 {
+            let dto = HistoryRecordDto {
+                hash: format!("{index:064X}"),
+                profile_type: ProfileType::Text,
+                text: format!("item {index}"),
+                size: 1,
+                starred: index.is_multiple_of(2),
+                create_time: Timestamp::from_unix_seconds(1_000 + index as i64),
+                last_accessed: Timestamp::from_unix_seconds(2_000 + index as i64),
+                last_modified: Timestamp::from_unix_seconds(1_000 + index as i64),
+                ..Default::default()
+            };
+            store.upsert_remote(&dto).unwrap();
+        }
+
+        let query = HistoryQueryDto {
+            page: 2,
+            sort_by_last_accessed: true,
+            ..Default::default()
+        };
+        let records = store.list(&query).unwrap();
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0].text, "item 4");
+        assert_eq!(records[4].text, "item 0");
+
+        let starred = store
+            .list(&HistoryQueryDto {
+                starred: Some(true),
+                sort_by_last_accessed: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(starred.len(), 28);
+        assert_eq!(starred[0].text, "item 54");
+
+        // `only_untagged` 会关闭 SQL 下推；结果应与快速路径一致。
+        let in_memory = store
+            .list(&HistoryQueryDto {
+                starred: Some(true),
+                only_untagged: true,
+                sort_by_last_accessed: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            starred.iter().map(|record| record.id).collect::<Vec<_>>(),
+            in_memory.iter().map(|record| record.id).collect::<Vec<_>>()
+        );
+
+        let images = store
+            .list(&HistoryQueryDto {
+                types: ProfileTypeFilter::IMAGE,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(images.is_empty());
     }
 }

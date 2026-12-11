@@ -49,7 +49,8 @@ impl Clipboard for FakeClipboard {
     fn write(&self, content: &ClipboardWrite) -> Result<()> {
         let snapshot = match content {
             ClipboardWrite::Text(text) => ClipboardSnapshot::Text(text.clone()),
-            ClipboardWrite::ImagePng(bytes) => {
+            ClipboardWrite::ImagePng(bytes)
+            | ClipboardWrite::FilesWithImage { image: bytes, .. } => {
                 let image = image::load_from_memory(bytes)
                     .map_err(|error| anyhow!("无法解码 PNG: {error}"))?
                     .to_rgba8();

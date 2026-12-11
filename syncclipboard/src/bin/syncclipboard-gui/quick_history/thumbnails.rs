@@ -1,12 +1,13 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::store::Store;
+use super::store::{MAX_IMAGE_PIXELS, PreviewInput, Store};
 
 const SIZE: [usize; 2] = [256, 144];
 
@@ -145,8 +146,11 @@ impl Worker {
                         Request::Detail(id, limit) => (id, limit),
                     };
                     let image = match &store {
-                        Ok(store) => store.payload(id).and_then(|blob| {
-                            thumbnail(BufReader::with_capacity(16 * 1024, blob), limit)
+                        Ok(store) => store.preview_input(id).and_then(|input| match input {
+                            PreviewInput::Png(blob) => {
+                                thumbnail(BufReader::with_capacity(16 * 1024, blob), limit)
+                            }
+                            PreviewInput::File(path) => file_thumbnail(&path, limit),
                         }),
                         Err(error) => Err(anyhow!("无法打开本地预览库：{error:#}")),
                     };
@@ -159,12 +163,60 @@ impl Worker {
     }
 }
 
+fn file_thumbnail(path: &Path, limit: [usize; 2]) -> Result<Thumbnail> {
+    let is_png = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("png"));
+    let (width, height) = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_dimensions()?;
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS as u64 {
+        bail!("图片尺寸过大");
+    }
+    if is_png {
+        let file = File::open(path).with_context(|| format!("无法打开图片 {}", path.display()))?;
+        if let Ok(image) = thumbnail(BufReader::with_capacity(16 * 1024, file), limit) {
+            return Ok(image);
+        }
+        // 交错 PNG 不能逐行采样，退回完整解码。
+    }
+    dynamic_thumbnail(image::open(path)?, limit)
+}
+
+fn dynamic_thumbnail(
+    image: image::DynamicImage,
+    [max_width, max_height]: [usize; 2],
+) -> Result<Thumbnail> {
+    let image = image
+        .thumbnail(max_width as u32, max_height as u32)
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in image.pixels() {
+        let [r, g, b, alpha] = pixel.0;
+        let alpha = u32::from(alpha);
+        let on_white =
+            |channel: u8| ((u32::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        pixels.extend_from_slice(&[on_white(b), on_white(g), on_white(r), alpha as u8]);
+    }
+    Ok(Thumbnail {
+        width: width as i32,
+        height: height as i32,
+        pixels,
+    })
+}
+
 fn thumbnail(input: impl BufRead + Seek, [max_width, max_height]: [usize; 2]) -> Result<Thumbnail> {
     let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
     let source = reader.info();
     let (width, height) = (source.width as usize, source.height as usize);
+    ensure!(
+        width.saturating_mul(height) <= MAX_IMAGE_PIXELS,
+        "图片尺寸过大"
+    );
     ensure!(!source.interlaced, "本地预览只读取非交错 PNG");
     let (mut out_width, mut out_height) = (width, height);
     if out_width > max_width {
@@ -249,6 +301,50 @@ fn hover_uses_original_resolution_independent_of_row_thumbnail() -> Result<()> {
     previews.request_detail(None);
     assert!(previews.detail().is_none());
     assert!(previews.get(id).is_some());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn previews_image_files_from_disk_by_path() -> Result<()> {
+    use image::ImageEncoder;
+    use std::time::{Duration, Instant};
+    use syncclipboard::client::clipboard::ClipboardSnapshot;
+
+    let dir = tempfile::tempdir()?;
+    let image_path = dir.path().join("screenshot.png");
+    let mut data = Vec::new();
+    let pixels = [255, 0, 0, 255]
+        .into_iter()
+        .cycle()
+        .take(4 * 4 * 4)
+        .collect::<Vec<_>>();
+    image::codecs::png::PngEncoder::new(&mut data).write_image(
+        &pixels,
+        4,
+        4,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    std::fs::write(&image_path, &data)?;
+
+    let database = dir.path().join("history.db");
+    let mut store = Store::open(&database)?;
+    store.record(ClipboardSnapshot::Files(vec![image_path]))?;
+    let entry = store.entries("")?.remove(0);
+    assert!(entry.image_file);
+    drop(store);
+
+    let mut previews = Thumbnails::new(database);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while previews.get(entry.id).is_none() && Instant::now() < deadline {
+        previews.refresh(vec![entry.id])?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    let image = previews
+        .get(entry.id)
+        .and_then(|image| image.as_ref().ok())
+        .context("没有生成图片文件缩略图")?;
+    assert_eq!((image.width, image.height), (4, 4));
     Ok(())
 }
 

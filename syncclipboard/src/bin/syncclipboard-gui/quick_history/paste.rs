@@ -21,7 +21,12 @@ pub(super) struct PendingPaste {
 
 impl PasteTarget {
     pub fn start(&self, content: ClipboardWrite) -> Result<PendingPaste> {
-        if let ClipboardWrite::Files(paths) = &content {
+        let paths = match &content {
+            ClipboardWrite::Files(paths) => Some(paths),
+            ClipboardWrite::FilesWithImage { files, .. } => Some(files),
+            _ => None,
+        };
+        if let Some(paths) = paths {
             ensure!(
                 paths.iter().all(|path| path.exists()),
                 "剪贴板中的一个或多个文件已不存在"

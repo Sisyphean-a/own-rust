@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{Context, Result, anyhow};
 
 use crate::client::api::{ClientApiError, UploadHistoryResult};
@@ -70,16 +72,14 @@ impl SyncEngine {
     async fn content_filter_reason(&self, profile: &mut Profile) -> Result<Option<String>> {
         match profile {
             Profile::Text(profile) => {
+                // 大文本只借用现有缓冲；仅非内联文本需要读取传输文件。
                 let text = match &profile.full_text {
-                    Some(text) => text.clone(),
-                    None if profile.has_data => {
-                        if let Some(path) = &profile.transfer_path {
-                            tokio::fs::read_to_string(path).await?
-                        } else {
-                            profile.text.clone()
-                        }
-                    }
-                    None => profile.text.clone(),
+                    Some(text) => Cow::Borrowed(text.as_str()),
+                    None if profile.has_data => match &profile.transfer_path {
+                        Some(path) => Cow::Owned(tokio::fs::read_to_string(path).await?),
+                        None => Cow::Borrowed(profile.text.as_str()),
+                    },
+                    None => Cow::Borrowed(profile.text.as_str()),
                 };
                 if self.config.text_filter.allows_upload(&text) {
                     Ok(None)

@@ -98,8 +98,8 @@ impl S3Client {
                 port
             )
         };
-        let payload = body.clone().unwrap_or_default();
-        let payload_hash = hex::encode(Sha256::digest(&payload));
+        // 签名只需要载荷哈希；直接借用 body，避免为大文件额外复制一份。
+        let payload_hash = hex::encode(Sha256::digest(body.as_deref().unwrap_or_default()));
         let now = chrono::Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date = now.format("%Y%m%d").to_string();

@@ -176,6 +176,13 @@ impl GuiApp {
                                     if ui.add(quiet_button("停止同步")).clicked() {
                                         self.desktop.stop_sync();
                                     }
+                                    if ui
+                                        .add(quiet_button("重启同步"))
+                                        .on_hover_text("重新加载配置并重建同步引擎")
+                                        .clicked()
+                                    {
+                                        self.desktop.restart_sync();
+                                    }
                                 },
                             );
                         });

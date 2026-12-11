@@ -43,6 +43,11 @@ pub enum ClipboardWrite {
     Text(String),
     ImagePng(Vec<u8>),
     Files(Vec<PathBuf>),
+    /// 同时提供文件列表与图片数据，兼容只读取图片的接收方。
+    FilesWithImage {
+        files: Vec<PathBuf>,
+        image: Vec<u8>,
+    },
     Empty,
 }
 

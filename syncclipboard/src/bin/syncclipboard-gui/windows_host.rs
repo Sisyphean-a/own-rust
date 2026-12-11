@@ -27,6 +27,10 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
     let exe = std::env::current_exe().context("无法定位桌面程序")?;
     let tray = DesktopTray::new().context("无法创建系统托盘")?;
     let mut controller = DesktopController::new(paths, no_proxy)?;
+    let mut tray = tray;
+    if let Err(error) = tray.sync_state(controller.state.running) {
+        controller.handle(DesktopAction::Log(format!("无法更新托盘菜单：{error:#}")));
+    }
     let mut history = match QuickHistory::new(&root) {
         Ok(history) => {
             if history.waiting_for_hotkey() {
@@ -97,13 +101,20 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
         controller.tick();
         for action in tray.actions() {
             match action {
-                TrayAction::Start => controller.handle(DesktopAction::Start),
-                TrayAction::Stop => controller.handle(DesktopAction::Stop),
+                TrayAction::Toggle => controller.handle(if controller.state.running {
+                    DesktopAction::Stop
+                } else {
+                    DesktopAction::Start
+                }),
+                TrayAction::Restart => controller.handle(DesktopAction::Restart),
                 TrayAction::Show => {
                     open_viewer(&mut viewer, &mut controller, &exe, &root, no_proxy)
                 }
                 TrayAction::Exit => break 'messages Ok(()),
             }
+        }
+        if let Err(error) = tray.sync_state(controller.state.running) {
+            controller.handle(DesktopAction::Log(format!("无法更新托盘菜单：{error:#}")));
         }
         if let Some(window) = &mut viewer {
             window.publish(&controller.state);

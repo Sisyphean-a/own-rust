@@ -76,6 +76,32 @@ pub fn normalize_title(title: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(normalized))
 }
 
+/// ASCII 大小写不敏感的子串匹配。
+///
+/// `folded` 要求已是仅折叠 ASCII 大写后的查询文本，与历史查询原有
+/// `ascii_lower(text).contains(folded)` 语义一致，但不会为每条记录分配
+/// 一份小写副本。
+pub fn contains_folded(haystack: &str, folded: &str) -> bool {
+    if folded.is_empty() {
+        return true;
+    }
+    // 长查询直接分配小写副本，避免逐窗口比较退化为 O(n*m)。
+    if folded.len() > 64 {
+        return haystack.to_ascii_lowercase().contains(folded);
+    }
+    let haystack = haystack.as_bytes();
+    let needle = folded.as_bytes();
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(left, right)| left.to_ascii_lowercase() == *right)
+    })
+}
+
 /// 官方历史冲突规则：5 分钟内比较版本号，否则比较修改时间。
 pub fn should_update(
     old_version: i32,
@@ -97,6 +123,18 @@ pub fn should_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_search_matches_ascii_case_insensitively() {
+        assert!(contains_folded("Hello World", "hello"));
+        assert!(contains_folded(
+            "Hello World",
+            "WORLD".to_ascii_lowercase().as_str()
+        ));
+        assert!(contains_folded("中文Needle结尾", "needle"));
+        assert!(!contains_folded("Hello", "hello world"));
+        assert!(contains_folded("anything", ""));
+    }
 
     #[test]
     fn version_window_matches_official() {

@@ -131,3 +131,93 @@ fn insert_get_and_update() {
     assert_eq!(again.tags, Some(vec!["a".into()]));
     assert!(again.starred);
 }
+
+#[test]
+fn query_page_filters_and_paginates_in_sql() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = HistoryDb::open(temp.path().join("history.db")).unwrap();
+    for index in 0..6u32 {
+        let mut record = sample();
+        record.hash = format!("{index:064X}");
+        record.text = format!("item {index}");
+        record.starred = index.is_multiple_of(2);
+        record.create_time = Timestamp::from_unix_seconds(1_000 + index as i64);
+        record.last_accessed = Timestamp::from_unix_seconds(2_000 + index as i64);
+        record.last_modified = record.create_time;
+        db.insert(&record).unwrap();
+    }
+
+    let page = db
+        .query_page(
+            HARD_CODED_USER_ID,
+            &HistoryPageQuery {
+                types: Vec::new(),
+                starred: None,
+                before: None,
+                after: None,
+                modified_after: None,
+                sort_by_last_accessed: false,
+                limit: 2,
+                offset: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].text, "item 3");
+    assert_eq!(page[1].text, "item 2");
+
+    let starred = db
+        .query_page(
+            HARD_CODED_USER_ID,
+            &HistoryPageQuery {
+                types: Vec::new(),
+                starred: Some(true),
+                before: None,
+                after: None,
+                modified_after: None,
+                sort_by_last_accessed: true,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(starred.len(), 3);
+    assert_eq!(starred[0].text, "item 4");
+
+    let recent = db
+        .query_page(
+            HARD_CODED_USER_ID,
+            &HistoryPageQuery {
+                types: Vec::new(),
+                starred: None,
+                before: None,
+                after: Some(Timestamp::from_unix_seconds(1_003)),
+                modified_after: None,
+                sort_by_last_accessed: false,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(recent.len(), 3);
+    assert_eq!(recent[0].text, "item 5");
+    assert_eq!(recent[1].text, "item 4");
+    assert_eq!(recent[2].text, "item 3");
+
+    let images = db
+        .query_page(
+            HARD_CODED_USER_ID,
+            &HistoryPageQuery {
+                types: vec![ProfileType::Image],
+                starred: None,
+                before: None,
+                after: None,
+                modified_after: None,
+                sort_by_last_accessed: false,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert!(images.is_empty());
+}

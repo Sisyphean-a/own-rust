@@ -21,6 +21,19 @@ use crate::core::model::{ProfileType, Timestamp};
 
 pub const HARD_CODED_USER_ID: &str = "default_user";
 
+/// 简单历史查询（无标签/文本搜索）的下推参数。
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryPageQuery {
+    pub types: Vec<ProfileType>,
+    pub starred: Option<bool>,
+    pub before: Option<Timestamp>,
+    pub after: Option<Timestamp>,
+    pub modified_after: Option<Timestamp>,
+    pub sort_by_last_accessed: bool,
+    pub limit: i64,
+    pub offset: i64,
+}
+
 pub struct HistoryDb {
     path: PathBuf,
     connection: Mutex<Connection>,
@@ -64,6 +77,8 @@ impl HistoryDb {
             );
             CREATE INDEX IF NOT EXISTS IX_History_User_CreateTime_ID
                 ON HistoryRecords(UserId, CreateTime, ID);
+            CREATE INDEX IF NOT EXISTS IX_History_User_LastAccessed_ID
+                ON HistoryRecords(UserId, LastAccessed, ID);
             CREATE INDEX IF NOT EXISTS IX_History_User_Stared_CreateTime_ID
                 ON HistoryRecords(UserId, Stared, CreateTime, ID);
             CREATE INDEX IF NOT EXISTS IX_History_User_Stared_Type_CreateTime_ID
@@ -160,6 +175,79 @@ impl HistoryDb {
         let connection = self.lock()?;
         let mut statement = connection.prepare("SELECT * FROM HistoryRecords WHERE UserId = ?1")?;
         let rows = statement.query_map(params![user_id], row_to_record)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 在 SQLite 内聚合统计，避免为计数把全部历史记录读入内存。
+    /// 返回 `(总数, 星标数, 已删除数)`。
+    pub fn counts(&self, user_id: &str) -> Result<(i64, i64, i64)> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN Stared = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN IsDeleted = 1 THEN 1 ELSE 0 END), 0)
+                 FROM HistoryRecords WHERE UserId = ?1",
+                params![user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .context("统计历史记录失败")
+    }
+
+    /// 把类型、星标、时间范围与分页下推到 SQLite，只读取当前页的记录。
+    ///
+    /// 仅用于不含标签/文本搜索的查询；含搜索条件时由调用方保留内存过滤。
+    pub(crate) fn query_page(
+        &self,
+        user_id: &str,
+        query: &HistoryPageQuery,
+    ) -> Result<Vec<HistoryRecord>> {
+        use rusqlite::params_from_iter;
+        use rusqlite::types::Value;
+
+        let activity = if query.sort_by_last_accessed {
+            "LastAccessed"
+        } else {
+            "CreateTime"
+        };
+        let mut sql = String::from("SELECT * FROM HistoryRecords WHERE UserId = ?");
+        let mut values = vec![Value::Text(user_id.to_string())];
+        if !query.types.is_empty() {
+            sql.push_str(" AND Type IN (");
+            for (index, profile_type) in query.types.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                values.push(Value::Integer(*profile_type as i32 as i64));
+            }
+            sql.push(')');
+        }
+        if let Some(starred) = query.starred {
+            sql.push_str(" AND Stared = ?");
+            values.push(Value::Integer(starred as i64));
+        }
+        if let Some(after) = query.after {
+            sql.push_str(&format!(" AND {activity} >= ?"));
+            values.push(Value::Text(storage_time(after)));
+        }
+        if let Some(before) = query.before {
+            sql.push_str(&format!(" AND {activity} < ?"));
+            values.push(Value::Text(storage_time(before)));
+        }
+        if let Some(modified_after) = query.modified_after {
+            sql.push_str(" AND LastModified >= ?");
+            values.push(Value::Text(storage_time(modified_after)));
+        }
+        sql.push_str(&format!(
+            " ORDER BY {activity} DESC, ID DESC LIMIT ? OFFSET ?"
+        ));
+        values.push(Value::Integer(query.limit));
+        values.push(Value::Integer(query.offset));
+
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values.iter()), row_to_record)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

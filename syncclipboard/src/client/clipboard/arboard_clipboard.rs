@@ -51,6 +51,23 @@ impl SystemClipboard {
         op(&mut open()?)
     }
 
+    fn write_image_arboard(&self, bytes: &[u8]) -> Result<()> {
+        use anyhow::Context;
+        let image = image::load_from_memory(bytes)
+            .context("无法解码剪贴板图片")?
+            .to_rgba8();
+        let (width, height) = image.dimensions();
+        self.with_arboard(|clipboard| {
+            clipboard
+                .set_image(arboard::ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: image.into_raw().into(),
+                })
+                .context("写入剪贴板图片失败")
+        })
+    }
+
     pub(super) fn write_arboard(&self, content: &ClipboardWrite) -> Result<()> {
         use anyhow::Context;
         match content {
@@ -59,21 +76,9 @@ impl SystemClipboard {
                     .set_text(text.clone())
                     .context("写入剪贴板文本失败")
             }),
-            ClipboardWrite::ImagePng(bytes) => {
-                let image = image::load_from_memory(bytes)
-                    .context("无法解码剪贴板图片")?
-                    .to_rgba8();
-                let (width, height) = image.dimensions();
-                self.with_arboard(|clipboard| {
-                    clipboard
-                        .set_image(arboard::ImageData {
-                            width: width as usize,
-                            height: height as usize,
-                            bytes: image.into_raw().into(),
-                        })
-                        .context("写入剪贴板图片失败")
-                })
-            }
+            ClipboardWrite::ImagePng(bytes) => self.write_image_arboard(bytes),
+            // 非 Windows 没有本地快捷面板的“文件+图片”回贴；优先写图片。
+            ClipboardWrite::FilesWithImage { image, .. } => self.write_image_arboard(image),
             #[cfg(target_os = "linux")]
             ClipboardWrite::Files(files) => self.with_arboard(|clipboard| {
                 clipboard
