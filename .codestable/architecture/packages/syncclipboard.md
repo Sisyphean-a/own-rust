@@ -20,11 +20,17 @@
 - [`client::sync`](../../../syncclipboard/src/client/sync.rs) 编排剪贴板上传、拉取、远端事件与历史同步；底层请求和存储适配留在 `client::api`、`client::remote`，数据落库和合并留在 `client::history`。
 - [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。
 - [`syncclipboard-gui.rs`](../../../syncclipboard/src/bin/syncclipboard-gui.rs) 只负责启动组装。`syncclipboard-gui/app` 组合设置、历史页面和桌面会话；页面各自持有编辑状态，桌面会话收发后台动作和状态，不另立同步流程。
-- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的面板。热键占用不阻止采集，释放后由后台重新注册；面板只渲染可见行，并按需从库中流式解码缩略图，不在托盘进程缓存预览。系统剪贴板适配为远端写入和本地回贴附加不同的格式标记，标记和内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
+- Windows GUI 构建通过 [`build.rs`](../../../syncclipboard/build.rs) 复用运行时的[图标绘制](../../../syncclipboard/src/client/desktop/icon.rs)，生成多尺寸 ICO 并只嵌入 GUI 的 EXE，避免资源管理器、主窗口和托盘的图标分开维护。
+- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的面板。热键占用不阻止采集，释放后由后台重新注册；唤出时后台传递鼠标的物理坐标，面板再按目标显示器的 DPI 和工作区定位，不改变回贴目标。面板只渲染可见行，并按需从库中流式解码缩略图，不在托盘进程缓存预览。系统剪贴板适配为远端写入和本地回贴附加不同的格式标记，标记和内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
 
 ## 依赖方向
 
 `server` 与 `client` 依赖 `core`，互不依赖。发布桌面版时关闭默认 `server` feature，避免构建服务端。平台剪贴板代码由 `client::clipboard` 抽象隔离。
+
+## Windows 桌面交付
+
+- 在仓库根目录用 `cargo build -p syncclipboard --profile desktop --no-default-features --features gui --bin syncclipboard-gui --locked` 构建。交付只指向 `target/desktop/syncclipboard-gui.exe`，不创建额外的输出目录或交付调试符号、构建中间文件。
+- 打包前如本仓的 Windows 桌面客户端仍在运行，可直接关闭其托盘后台和图形子进程，等待退出后在原路径重建。不要为绕开占用改发布路径，也不要因此清理客户端配置、历史数据或停止服务端。
 
 ## 服务端交付
 

@@ -2,6 +2,8 @@
 
 #[path = "quick_history/panel.rs"]
 mod panel;
+#[path = "quick_history/position.rs"]
+mod position;
 #[path = "quick_history/store.rs"]
 mod store;
 #[path = "quick_history/thumbnails.rs"]
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use syncclipboard::client::clipboard::{create_clipboard, read_for_local_history};
-use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND};
+use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND, POINT};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
@@ -23,8 +25,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VIRTUAL_KEY, VK_OEM_3,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, GetForegroundWindow, HWND_MESSAGE,
-    MB_ICONERROR, MSG, MessageBoxW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_HOTKEY,
+    AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, GetForegroundWindow,
+    GetPhysicalCursorPos, HWND_MESSAGE, MB_ICONERROR, MSG, MessageBoxW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_HOTKEY,
 };
 use windows::core::{HSTRING, w};
 
@@ -143,9 +146,14 @@ impl QuickHistory {
         }
         let target = unsafe { GetForegroundWindow() };
         ensure!(!target.is_invalid(), "没有可接收粘贴的前台窗口");
+        let mut cursor = POINT::default();
+        // 后台和面板的 DPI 感知状态可能不同，进程间统一传物理屏幕坐标。
+        unsafe { GetPhysicalCursorPos(&mut cursor) }.context("无法读取鼠标位置")?;
         let child = Command::new(exe)
             .arg("--quick-history-target")
             .arg((target.0 as isize).to_string())
+            .arg(cursor.x.to_string())
+            .arg(cursor.y.to_string())
             .arg("--data-dir")
             .arg(root)
             .stdin(Stdio::null())

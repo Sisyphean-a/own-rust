@@ -16,13 +16,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow,
 };
 
+use super::position::{PANEL_SIZE, place_at_cursor};
 use super::store::{Entry, Kind, Store};
 use super::thumbnails::Thumbnails;
 use crate::theme::install_fonts;
 
 const ROW_HEIGHT: f32 = 45.0;
 
-pub fn run_panel(root: &Path, window: isize) -> Result<()> {
+pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
     let target = PasteTarget::new(HWND(window as *mut _))?;
     let database = super::db_path(root);
     let store = Store::open(&database)?;
@@ -31,17 +32,18 @@ pub fn run_panel(root: &Path, window: isize) -> Result<()> {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("本地剪贴板历史")
-                .with_inner_size([370.0, 400.0])
+                .with_icon(crate::window_icon())
+                .with_inner_size(PANEL_SIZE.map(|size| size as f32))
                 .with_min_inner_size([310.0, 290.0])
                 .with_decorations(false)
                 .with_taskbar(false)
                 .with_active(true)
                 .with_always_on_top(),
-            centered: true,
             persist_window: false,
             ..Default::default()
         },
         Box::new(move |cc| {
+            place_at_cursor(cc, cursor)?;
             install_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::Theme::Light);
             let mut visuals = egui::Visuals::light();
@@ -304,13 +306,6 @@ impl eframe::App for Panel {
                 });
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.weak("仅本机");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.weak("↑↓ 选择    Enter 粘贴    Esc 关闭");
-                        });
-                    });
                 }
             });
 

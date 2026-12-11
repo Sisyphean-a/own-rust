@@ -26,13 +26,22 @@ use syncclipboard::client::desktop::icon;
 use syncclipboard::client::history::ClientHistoryStore;
 use theme::{install_fonts, install_theme};
 
+fn window_icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    egui::IconData {
+        rgba: icon::rgba(SIZE as usize),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
 #[cfg(windows)]
 #[derive(PartialEq, Eq)]
 enum DesktopMode {
     Show,
     Background,
     Viewer,
-    QuickHistory(isize),
+    QuickHistory { target: isize, cursor: [i32; 2] },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,7 +65,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(windows)]
             Some("--quick-history-target") => {
                 let target = args.next().ok_or("缺少粘贴目标窗口")?;
-                mode = DesktopMode::QuickHistory(target.to_str().ok_or("粘贴目标无效")?.parse()?);
+                let x = args.next().ok_or("缺少鼠标横坐标")?;
+                let y = args.next().ok_or("缺少鼠标纵坐标")?;
+                mode = DesktopMode::QuickHistory {
+                    target: target.to_str().ok_or("粘贴目标无效")?.parse()?,
+                    cursor: [
+                        x.to_str().ok_or("鼠标横坐标无效")?.parse()?,
+                        y.to_str().ok_or("鼠标纵坐标无效")?.parse()?,
+                    ],
+                };
             }
             _ => return Err("未知的桌面启动参数".into()),
         }
@@ -67,8 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     #[cfg(windows)]
-    if let DesktopMode::QuickHistory(target) = mode {
-        if let Err(error) = quick_history::run_panel(&paths.root, target) {
+    if let DesktopMode::QuickHistory { target, cursor } = mode {
+        if let Err(error) = quick_history::run_panel(&paths.root, target, cursor) {
             quick_history::show_error(&format!("{error:#}"));
             return Err(error.into());
         }
@@ -106,11 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_inner_size([1000.0, 640.0])
                 .with_min_inner_size([700.0, 400.0])
                 .with_title("剪贴板同步")
-                .with_icon(egui::IconData {
-                    rgba: icon::rgba(64),
-                    width: 64,
-                    height: 64,
-                }),
+                .with_icon(window_icon()),
             centered: true,
             persist_window: false,
             ..Default::default()
