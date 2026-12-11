@@ -1,0 +1,3 @@
+[alias]
+# 只清理 dev/test 构建缓存，保留 release 与桌面版产物。
+clean-debug = "clean --profile dev"

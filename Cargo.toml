@@ -2,6 +2,22 @@
 resolver = "2"
 members = ["syncclipboard"]
 
+# 调试构建只保留行号级调试信息；依赖不生成调试符号。
+# 这样保留增量编译和断点能力，同时避免每个构建单元生成数百 MB 的 PDB。
+[profile.dev]
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
+debug = false
+
+# cargo test 使用 test profile，沿用同样的取舍。
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = false
+
 [profile.desktop]
 inherits = "release"
 opt-level = "z"
