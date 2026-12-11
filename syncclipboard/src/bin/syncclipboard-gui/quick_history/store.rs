@@ -57,12 +57,17 @@ impl Store {
         db.busy_timeout(Duration::from_secs(1))?;
         db.execute_batch(
             "PRAGMA secure_delete = ON;
+             PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS clips (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  digest BLOB NOT NULL UNIQUE,
                  kind INTEGER NOT NULL,
                  summary TEXT NOT NULL,
                  payload BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS clip_recency (
+                 clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+                 recency INTEGER NOT NULL
              );",
         )?;
         Ok(Self(db))
@@ -132,18 +137,24 @@ impl Store {
             "INSERT INTO clips (digest, kind, summary, payload) VALUES (?1, ?2, ?3, ?4)",
             params![digest.as_slice(), kind as i64, summary, payload],
         )?;
+        touch(&tx, tx.last_insert_rowid())?;
         tx.execute(
             "DELETE FROM clips WHERE id IN (
                  SELECT id FROM (
-                     SELECT id, row_number() OVER recent AS position,
+                     SELECT clips.id, row_number() OVER recent AS position,
                          sum(length(payload)) OVER recent AS bytes
-                     FROM clips WINDOW recent AS (ORDER BY id DESC)
+                     FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
+                     WINDOW recent AS (ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC)
                  ) WHERE position > ?1 OR bytes > ?2
              )",
             params![MAX_ENTRIES, MAX_TOTAL_BYTES],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn promote(&self, id: i64) -> Result<()> {
+        touch(&self.0, id)
     }
 
     pub fn open_preview(path: &Path) -> Result<Self> {
@@ -197,9 +208,10 @@ impl Store {
     pub fn entries(&self, query: &str) -> Result<Vec<Entry>> {
         let query = query.trim().to_lowercase();
         let mut statement = self.0.prepare_cached(
-            "SELECT id, kind, summary,
+            "SELECT clips.id, kind, summary,
                  CASE WHEN ?1 <> '' AND kind IN (1, 3) THEN CAST(payload AS TEXT) END
-             FROM clips ORDER BY id DESC",
+             FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
+             ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC",
         )?;
         let mut rows = statement.query([&query])?;
         let mut result = Vec::new();
@@ -234,6 +246,18 @@ impl Store {
             Kind::Files => Ok(ClipboardWrite::Files(serde_json::from_slice(&record.1)?)),
         }
     }
+}
+
+fn touch(db: &Connection, id: i64) -> Result<()> {
+    // 最近使用的顺序独立存储；提升一个图片条目不需要重写原图载荷。
+    db.execute(
+        "INSERT INTO clip_recency (clip_id, recency)
+         VALUES (?1, MAX(COALESCE((SELECT MAX(recency) FROM clip_recency), 0),
+                        COALESCE((SELECT MAX(id) FROM clips), 0)) + 1)
+         ON CONFLICT(clip_id) DO UPDATE SET recency = excluded.recency",
+        [id],
+    )?;
+    Ok(())
 }
 
 fn matches_query(query: &str, summary: &str, kind: Kind, body: Option<&str>) -> Result<bool> {
@@ -284,16 +308,63 @@ mod tests {
     }
 
     #[test]
-    fn retention_does_not_remove_newest_or_keep_unbounded_counts() -> Result<()> {
+    fn promotes_existing_rows_without_rewriting_or_duplicating_payloads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.db");
+        let old = Connection::open(&path)?;
+        old.execute_batch(
+            "CREATE TABLE clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, digest BLOB NOT NULL UNIQUE,
+                kind INTEGER NOT NULL, summary TEXT NOT NULL, payload BLOB NOT NULL
+            );
+            INSERT INTO clips (digest, kind, summary, payload) VALUES
+                (X'01', 1, 'first', X'6669727374'),
+                (X'02', 1, 'second', X'7365636f6e64');",
+        )?;
+        drop(old);
+
+        let mut store = Store::open(&path)?;
+        assert_eq!(store.entries("")?[0].id, 2);
+        store.promote(1)?;
+        store.promote(1)?;
+        assert_eq!(
+            store
+                .entries("")?
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(store.content(1)?, ClipboardWrite::Text("first".into()));
+        assert_eq!(store.content(2)?, ClipboardWrite::Text("second".into()));
+        store.record(ClipboardSnapshot::Text("third".into()))?;
+        drop(store);
+        let store = Store::open(&path)?;
+        assert_eq!(
+            store
+                .entries("")?
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [3, 1, 2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_recently_pasted_entries_without_exceeding_the_cap() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(&dir.path().join("local.db"))?;
-        for i in 0..=MAX_ENTRIES {
+        for i in 0..MAX_ENTRIES {
             store.record(ClipboardSnapshot::Text(format!("clip-{i:03}")))?;
         }
+        store.promote(store.entries("clip-000")?[0].id)?;
+        store.record(ClipboardSnapshot::Text(format!("clip-{MAX_ENTRIES:03}")))?;
         let entries = store.entries("")?;
         assert_eq!(entries.len(), MAX_ENTRIES);
         assert_eq!(entries[0].summary, format!("clip-{MAX_ENTRIES:03}"));
-        assert!(store.entries("clip-000")?.is_empty());
+        assert_eq!(entries[1].summary, "clip-000");
+        assert!(store.entries("clip-001")?.is_empty());
         Ok(())
     }
 }

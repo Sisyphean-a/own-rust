@@ -21,7 +21,7 @@
 - [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。
 - [`syncclipboard-gui.rs`](../../../syncclipboard/src/bin/syncclipboard-gui.rs) 只负责启动组装。`syncclipboard-gui/app` 组合设置、历史页面和桌面会话；页面各自持有编辑状态，桌面会话收发后台动作和状态，不另立同步流程。
 - Windows GUI 构建通过 [`build.rs`](../../../syncclipboard/build.rs) 复用运行时的[图标绘制](../../../syncclipboard/src/client/desktop/icon.rs)，生成多尺寸 ICO 并只嵌入 GUI 的 EXE，避免资源管理器、主窗口和托盘的图标分开维护。
-- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的面板。热键占用不阻止采集，释放后由后台重新注册；唤出时后台传递鼠标的物理坐标，面板再按目标显示器的 DPI 和工作区定位，不改变回贴目标。面板只渲染可见行，并按需从库中流式解码缩略图，不在托盘进程缓存预览。系统剪贴板适配为远端写入和本地回贴附加不同的格式标记，标记和内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
+- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的 [Win32/GDI 面板进程](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history/panel.rs)。快捷面板不初始化 egui 或 OpenGL，保留与托盘后台的进程隔离；管理窗口仍使用 egui。热键占用不阻止采集，释放后由后台重新注册；唤出时后台在逐屏 DPI 上下文中读取并传递鼠标物理坐标，面板再按目标显示器的 DPI 和工作区定位，不改变回贴目标。面板只渲染可见行；行内缩略图和悬停原图预览分开流式解码，原图预览不超过当前工作区，离开后不保留；托盘进程不缓存预览。系统剪贴板适配为远端写入和本地回贴附加不同的格式标记，标记和内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
 
 ## 依赖方向
 

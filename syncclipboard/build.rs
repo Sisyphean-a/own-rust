@@ -7,13 +7,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gui")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=src/client/desktop/icon.rs");
-        embed_icon()?;
+        println!("cargo:rerun-if-changed=windows-gui.manifest");
+        embed_gui_resources()?;
     }
     Ok(())
 }
 
 #[cfg(feature = "gui")]
-fn embed_icon() -> Result<(), Box<dyn std::error::Error>> {
+fn embed_gui_resources() -> Result<(), Box<dyn std::error::Error>> {
     use std::{env, fs, path::PathBuf};
 
     const SIZES: [usize; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
@@ -48,7 +49,14 @@ fn embed_icon() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(out_dir.join("syncclipboard.ico"), ico)?;
 
     let rc = out_dir.join("syncclipboard.rc");
-    fs::write(&rc, "1 ICON \"syncclipboard.ico\"\n")?;
+    fs::write(
+        out_dir.join("syncclipboard.manifest"),
+        include_str!("windows-gui.manifest"),
+    )?;
+    fs::write(
+        &rc,
+        "1 ICON \"syncclipboard.ico\"\n1 24 \"syncclipboard.manifest\"\n",
+    )?;
     embed_resource::compile_for(
         &rc,
         ["syncclipboard-gui"],

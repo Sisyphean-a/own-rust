@@ -1,555 +1,1043 @@
+use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use eframe::egui::{self, Event, ImeEvent, Key, Modifiers, ViewportCommand};
-use syncclipboard::client::clipboard::{
-    ClipboardWrite, create_clipboard, write_local_history_replay,
+use anyhow::{Context, Result, ensure};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, ODS_SELECTED,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::Ime::{
+    GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    EnableWindow, GetKeyState, ReleaseCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU,
+    VK_RETURN, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    SetForegroundWindow,
-};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
 
-use super::position::{PANEL_SIZE, place_at_cursor};
+use super::paste::{PasteTarget, PendingPaste};
+use super::position::{PANEL_SIZE, detail_bounds, place_at_cursor, work_area};
 use super::store::{Entry, Kind, Store};
-use super::thumbnails::Thumbnails;
-use crate::theme::install_fonts;
+use super::thumbnails::{Thumbnail, Thumbnails};
 
-const ROW_HEIGHT: f32 = 45.0;
+const CLASS: PCWSTR = w!("SyncClipboard.QuickHistory");
+const SEARCH: u16 = 1;
+const LIST: u16 = 2;
+const PASTE: u16 = 3;
+const CLOSE: u16 = 4;
+const ROW: i32 = 45;
+const TITLE: i32 = 26;
 
 pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
+    ensure!(
+        !unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+            .0
+            .is_null(),
+        "无法启用面板的多显示器 DPI"
+    );
+    let controls = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_STANDARD_CLASSES,
+    };
+    ensure!(
+        unsafe { InitCommonControlsEx(&controls) }.as_bool(),
+        "无法初始化原生面板控件"
+    );
     let target = PasteTarget::new(HWND(window as *mut _))?;
     let database = super::db_path(root);
     let store = Store::open(&database)?;
-    eframe::run_native(
-        "SyncClipboard 本地历史",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title("本地剪贴板历史")
-                .with_icon(crate::window_icon())
-                .with_inner_size(PANEL_SIZE.map(|size| size as f32))
-                .with_min_inner_size([310.0, 290.0])
-                .with_decorations(false)
-                .with_taskbar(false)
-                .with_active(true)
-                .with_always_on_top(),
-            persist_window: false,
-            ..Default::default()
-        },
-        Box::new(move |cc| {
-            place_at_cursor(cc, cursor)?;
-            install_fonts(&cc.egui_ctx);
-            cc.egui_ctx.set_theme(egui::Theme::Light);
-            let mut visuals = egui::Visuals::light();
-            visuals.selection.bg_fill = egui::Color32::from_rgb(219, 232, 249);
-            visuals.selection.stroke.color = egui::Color32::from_rgb(30, 71, 119);
-            cc.egui_ctx.set_visuals(visuals);
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
-            Ok(Box::new(Panel {
-                store,
-                target,
-                entries: Vec::new(),
-                selected: None,
-                query: String::new(),
-                version: None,
-                thumbnails: Thumbnails::new(database),
-                details: None,
-                scroll_offset: 0.0,
-                paste: None,
-                error: None,
-                focus_search: true,
-                scroll_selected: false,
-                was_focused: false,
-                composing: false,
-            }))
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance,
+        hIcon: unsafe { LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))) }?,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
+        lpszClassName: CLASS,
+        hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
+        ..Default::default()
+    };
+    ensure!(
+        unsafe { RegisterClassW(&class) } != 0,
+        "无法注册本地剪贴板窗口"
+    );
+    let main = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CLASS,
+            w!("本地剪贴板历史"),
+            WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
+            0,
+            0,
+            PANEL_SIZE[0],
+            PANEL_SIZE[1],
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .context("无法创建本地剪贴板面板")?;
+    place_at_cursor(main, cursor)?;
+    let tooltip = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            CLASS,
+            w!("剪贴板预览"),
+            WS_POPUP | WS_BORDER,
+            0,
+            0,
+            0,
+            0,
+            Some(main),
+            None,
+            Some(instance),
+            None,
+        )
+    }?;
+    let list = child(
+        main,
+        w!("LISTBOX"),
+        w!(""),
+        LIST,
+        WS_VSCROLL
+            | WS_TABSTOP
+            | WINDOW_STYLE(
+                (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32,
+            ),
+    )?;
+    let search = child(
+        main,
+        w!("EDIT"),
+        w!(""),
+        SEARCH,
+        WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+    )?;
+    let paste = child(main, w!("BUTTON"), w!("粘贴"), PASTE, WS_TABSTOP)?;
+    let close = child(
+        main,
+        w!("BUTTON"),
+        w!("关闭"),
+        CLOSE,
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+    )?;
+    let status = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD,
+            0,
+            0,
+            0,
+            0,
+            Some(main),
+            None,
+            None,
+            None,
+        )
+    }?;
+    send(
+        search,
+        EM_SETCUEBANNER,
+        1,
+        w!("搜索文本或文件名…").0 as isize,
+    );
+    let empty = child(list, w!("STATIC"), w!(""), 0, WINDOW_STYLE(0))?;
+
+    let state = Box::new(WindowState {
+        main,
+        panel: RefCell::new(Panel {
+            main,
+            tooltip,
+            search,
+            list,
+            paste,
+            close,
+            status,
+            empty,
+            store,
+            target,
+            thumbnails: Thumbnails::new(database),
+            entries: Vec::new(),
+            pending: None,
+            version: 0,
+            checked: Instant::now(),
+            query: String::new(),
+            font: HFONT::default(),
+            hover: None,
+            detail: None,
+            active: false,
         }),
-    )
-    .map_err(|error| anyhow::anyhow!("无法显示本地剪贴板面板：{error}"))
+    });
+    let data = &*state as *const WindowState as isize;
+    for window in [main, tooltip] {
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, data) };
+    }
+    let result = run_window(&state);
+    // 先销毁窗口再释放回调所引用的模型。
+    if unsafe { IsWindow(Some(main)) }.as_bool() {
+        let _ = unsafe { DestroyWindow(main) };
+    }
+    result
+}
+
+fn run_window(state: &WindowState) -> Result<()> {
+    {
+        let mut panel = state.panel.borrow_mut();
+        panel.update_font()?;
+        panel.layout();
+        panel.reload(None)?;
+    }
+    ensure!(
+        unsafe { SetTimer(Some(state.main), 1, 45, None) } != 0,
+        "无法启动本地面板计时器"
+    );
+    unsafe {
+        let _ = ShowWindow(state.main, SW_SHOW);
+        let _ = SetForegroundWindow(state.main);
+        let _ = SetFocus(Some(state.panel.borrow().search));
+    }
+    let mut msg = MSG::default();
+    loop {
+        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+            -1 => return Err(std::io::Error::last_os_error().into()),
+            0 => return Ok(()),
+            _ => (),
+        }
+        if msg.message == WM_KEYDOWN && state.panel.borrow_mut().key(msg.hwnd, msg.wParam.0) {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+struct WindowState {
+    main: HWND,
+    panel: RefCell<Panel>,
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const WindowState;
+    // SendMessage 可能重入窗口过程；初始化及重入期间不能再次取得模型的可变借用。
+    if let Some(state) = unsafe { pointer.as_ref() } {
+        if msg == WM_DESTROY && window == state.main {
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        if msg == WM_NCHITTEST && window != state.main {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+        if msg == WM_PAINT {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = unsafe { BeginPaint(window, &mut paint) };
+            if let Ok(panel) = state.panel.try_borrow() {
+                panel.paint(window, dc);
+            }
+            let _ = unsafe { EndPaint(window, &paint) };
+            return LRESULT(0);
+        }
+        if msg == WM_DRAWITEM && matches!(wparam.0 as u16, LIST | CLOSE) {
+            let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if let Ok(panel) = state.panel.try_borrow() {
+                if wparam.0 as u16 == LIST {
+                    panel.draw_row(item);
+                } else {
+                    panel.draw_close(item);
+                }
+            }
+            return LRESULT(1);
+        }
+        if window == state.main
+            && let Ok(mut panel) = state.panel.try_borrow_mut()
+        {
+            match msg {
+                WM_COMMAND => {
+                    panel.command(wparam.0 as u16, (wparam.0 >> 16) as u16);
+                    return LRESULT(0);
+                }
+                WM_SIZE => {
+                    panel.layout();
+                    return LRESULT(0);
+                }
+                WM_DPICHANGED => {
+                    let bounds = unsafe { &*(lparam.0 as *const RECT) };
+                    let moved = resize(window, *bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+                    if let Err(error) = moved.and_then(|()| panel.update_font()) {
+                        panel.error(error);
+                    }
+                    panel.layout();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wparam.0 == 1 => {
+                    panel.tick();
+                    return LRESULT(0);
+                }
+                WM_ACTIVATE => {
+                    if wparam.0 as u16 == WA_INACTIVE as u16 {
+                        if panel.active && panel.pending.is_none() {
+                            panel.dismiss();
+                        }
+                    } else {
+                        panel.active = true;
+                    }
+                }
+                WM_LBUTTONDOWN if (lparam.0 >> 16) as i16 as i32 <= px(window, TITLE) => {
+                    // 放开模型借用再进入系统的窗口拖动循环。
+                    drop(panel);
+                    let _ = unsafe { ReleaseCapture() };
+                    return unsafe {
+                        SendMessageW(
+                            window,
+                            WM_NCLBUTTONDOWN,
+                            Some(WPARAM(HTCAPTION as usize)),
+                            Some(LPARAM(0)),
+                        )
+                    };
+                }
+                _ => (),
+            }
+        }
+    }
+    unsafe { DefWindowProcW(window, msg, wparam, lparam) }
 }
 
 struct Panel {
+    main: HWND,
+    tooltip: HWND,
+    list: HWND,
+    search: HWND,
+    paste: HWND,
+    close: HWND,
+    status: HWND,
+    empty: HWND,
     store: Store,
     target: PasteTarget,
-    entries: Vec<Entry>,
-    selected: Option<usize>,
+    pending: Option<(i64, PendingPaste)>,
+    version: i64,
+    checked: Instant,
     query: String,
-    version: Option<i64>,
+    entries: Vec<Entry>,
     thumbnails: Thumbnails,
-    details: Option<(i64, Result<String, String>)>,
-    scroll_offset: f32,
-    paste: Option<(ClipboardWrite, Instant)>,
-    error: Option<String>,
-    focus_search: bool,
-    scroll_selected: bool,
-    was_focused: bool,
-    composing: bool,
+    font: HFONT,
+    hover: Option<(i64, Instant)>,
+    detail: Option<Detail>,
+    active: bool,
+}
+
+struct Detail {
+    cursor: POINT,
+    work: RECT,
+    content: DetailContent,
+}
+
+enum DetailContent {
+    Text(String),
+    Image,
 }
 
 impl Panel {
-    fn reload(&mut self, preserve_selection: bool) -> Result<()> {
-        let selected = preserve_selection.then(|| self.selected_id()).flatten();
-        let version = self.store.version()?;
-        self.entries = self.store.entries(&self.query)?;
-        self.version = Some(version);
-        self.selected = selected
-            .and_then(|id| self.entries.iter().position(|entry| entry.id == id))
-            .or_else(|| (!self.entries.is_empty()).then_some(0));
-        self.scroll_selected = true;
+    fn update_font(&mut self) -> Result<()> {
+        let font = unsafe {
+            CreateFontW(
+                -px(self.main, 14),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        ensure!(!font.is_invalid(), "无法创建本地面板字体");
+        let previous = std::mem::replace(&mut self.font, font);
+        for control in [
+            self.search,
+            self.list,
+            self.paste,
+            self.close,
+            self.status,
+            self.empty,
+        ] {
+            send(control, WM_SETFONT, font.0 as usize, 1);
+        }
+        if !previous.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(previous.0)) };
+        }
+        send(self.list, LB_SETITEMHEIGHT, 0, px(self.main, ROW) as isize);
         Ok(())
     }
 
-    fn selected_id(&self) -> Option<i64> {
-        self.entries.get(self.selected?).map(|entry| entry.id)
+    fn layout(&self) {
+        let bounds = client_rect(self.main);
+        let unit = |n| px(self.main, n);
+        let margin = unit(7);
+        let header = unit(TITLE);
+        let footer = unit(36);
+        let error_height = if unsafe { IsWindowVisible(self.status) }.as_bool() {
+            unit(37)
+        } else {
+            0
+        };
+        let field_y = (bounds.bottom - footer - error_height).max(header);
+        let paste_width = unit(45);
+        let pos = |control: HWND, x: i32, y: i32, width: i32, height: i32| {
+            let _ = unsafe { MoveWindow(control, x, y, width.max(1), height.max(1), true) };
+        };
+        pos(self.close, bounds.right - unit(29), 1, unit(27), header - 2);
+        pos(self.list, 0, header, bounds.right, field_y - header);
+        pos(
+            self.empty,
+            margin,
+            unit(20),
+            bounds.right - 2 * margin,
+            unit(26),
+        );
+        pos(
+            self.paste,
+            bounds.right - margin - paste_width,
+            field_y + margin,
+            paste_width,
+            unit(23),
+        );
+        pos(
+            self.search,
+            margin,
+            field_y + margin,
+            bounds.right - 3 * margin - paste_width,
+            unit(23),
+        );
+        pos(
+            self.status,
+            margin,
+            field_y + footer,
+            bounds.right - 2 * margin,
+            error_height,
+        );
+        let _ = unsafe { InvalidateRect(Some(self.main), None, false) };
     }
 
-    fn hover_text(&mut self, id: i64, kind: Kind) -> &str {
-        if self
-            .details
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != id)
+    fn selected(&self) -> Option<usize> {
+        let index = send(self.list, LB_GETCURSEL, 0, 0) as usize;
+        (index < self.entries.len()).then_some(index)
+    }
+
+    fn reload(&mut self, keep: Option<i64>) -> Result<()> {
+        let version = self.store.version()?;
+        let rows = self.store.entries(&self.query)?;
+        send(self.list, WM_SETREDRAW, 0, 0);
+        send(self.list, LB_RESETCONTENT, 0, 0);
+        self.entries = rows;
+        let mut failed = false;
+        for entry in &self.entries {
+            let label = HSTRING::from(row_label(entry));
+            if send(self.list, LB_ADDSTRING, 0, label.as_ptr() as isize) < 0 {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            self.entries.clear();
+            send(self.list, LB_RESETCONTENT, 0, 0);
+        }
+        if !self.entries.is_empty() {
+            let selection = keep
+                .and_then(|id| self.entries.iter().position(|entry| entry.id == id))
+                .unwrap_or(0);
+            send(self.list, LB_SETCURSEL, selection, 0);
+        }
+        send(self.list, WM_SETREDRAW, 1, 0);
+        let _ = unsafe { InvalidateRect(Some(self.list), None, true) };
+        let _ = unsafe { EnableWindow(self.paste, !self.entries.is_empty()) };
+        if self.entries.is_empty() {
+            let label = if self.query.trim().is_empty() {
+                w!("复制文本、图片或文件后会显示在这里")
+            } else {
+                w!("没有匹配的条目")
+            };
+            let _ = unsafe { SetWindowTextW(self.empty, label) };
+            let _ = unsafe { ShowWindow(self.empty, SW_SHOWNA) };
+        } else {
+            let _ = unsafe { ShowWindow(self.empty, SW_HIDE) };
+        }
+        self.version = version;
+        self.clear_hover();
+        ensure!(!failed, "无法加载剪贴板列表");
+        self.update_thumbnails()?;
+        Ok(())
+    }
+
+    fn command(&mut self, control: u16, notification: u16) {
+        match (control, notification as u32) {
+            (CLOSE, BN_CLICKED) => self.dismiss(),
+            (LIST, LBN_DBLCLK) | (PASTE, BN_CLICKED) => self.begin_paste(),
+            (SEARCH, EN_CHANGE) => {
+                let mut units =
+                    vec![0u16; unsafe { GetWindowTextLengthW(self.search) }.max(0) as usize + 1];
+                let count = unsafe { GetWindowTextW(self.search, &mut units) } as usize;
+                self.query = String::from_utf16_lossy(&units[..count]);
+                let _ = unsafe { ShowWindow(self.status, SW_HIDE) };
+                self.layout();
+                if let Err(error) = self.reload(None) {
+                    // 搜索失败后不能把旧结果当作新查询的候选。
+                    self.entries.clear();
+                    send(self.list, LB_RESETCONTENT, 0, 0);
+                    let _ = unsafe { EnableWindow(self.paste, false) };
+                    self.error(error);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn key(&mut self, focused: HWND, key: usize) -> bool {
+        if focused == self.search && ime_composing(self.search) {
+            return false;
+        }
+        let control = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+        let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+        if focused == self.search && control && !alt && key == usize::from(b'A') {
+            send(self.search, EM_SETSEL, 0, -1);
+            return true;
+        }
+        if control || alt {
+            return false;
+        }
+        match key as u16 {
+            key if key == VK_ESCAPE.0 => self.dismiss(),
+            key if key == VK_RETURN.0 && focused == self.close => self.dismiss(),
+            key if key == VK_RETURN.0 => self.begin_paste(),
+            key if key == VK_UP.0 || key == VK_DOWN.0 => {
+                if let Some(index) = self.selected() {
+                    let index = if key == VK_UP.0 {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(self.entries.len() - 1)
+                    };
+                    send(self.list, LB_SETCURSEL, index, 0);
+                    let (top, count) = self.visible_rows();
+                    if index < top || index >= top + count {
+                        send(
+                            self.list,
+                            LB_SETTOPINDEX,
+                            if index < top {
+                                index
+                            } else {
+                                index + 1 - count
+                            },
+                            0,
+                        );
+                    }
+                    if let Err(error) = self.update_thumbnails() {
+                        self.error(error);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn begin_paste(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(index) = self.selected() else {
+            return;
+        };
+        let id = self.entries[index].id;
+        self.clear_hover();
+        match self
+            .store
+            .content(id)
+            .and_then(|content| self.target.start(content))
         {
-            self.details = Some((
-                id,
+            Ok(pending) => self.pending = Some((id, pending)),
+            Err(error) => self.error(error),
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some((id, pending)) = &self.pending {
+            match self.target.complete(pending) {
+                Ok(false) => (),
+                Ok(true) => {
+                    let promotion = self.store.promote(*id);
+                    self.pending = None;
+                    match promotion {
+                        Ok(()) => self.dismiss(),
+                        Err(error) => {
+                            self.error(error.context("已发送粘贴，但未能更新本地历史顺序"))
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.pending = None;
+                    self.error(error);
+                    let _ = unsafe { SetForegroundWindow(self.main) };
+                }
+            }
+            return;
+        }
+        if self.checked.elapsed() >= Duration::from_millis(220) {
+            self.checked = Instant::now();
+            let result = self.store.version().and_then(|version| {
+                if version != self.version {
+                    self.reload(self.selected().map(|index| self.entries[index].id))?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.error(error);
+            }
+        }
+        self.update_hover();
+        if let Err(error) = self.update_thumbnails() {
+            self.error(error);
+        }
+    }
+
+    fn visible_rows(&self) -> (usize, usize) {
+        let top = send(self.list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+        let count = (client_rect(self.list).bottom / px(self.main, ROW)).max(1) as usize;
+        (top, count)
+    }
+
+    fn update_thumbnails(&mut self) -> Result<()> {
+        let (top, count) = self.visible_rows();
+        let visible = self
+            .entries
+            .iter()
+            .skip(top)
+            .take(count + 1)
+            .filter(|entry| entry.kind == Kind::Image)
+            .map(|entry| entry.id)
+            .collect();
+        if self.thumbnails.refresh(visible)? {
+            if self.thumbnails.detail().is_some() {
+                self.show_detail()?;
+            }
+            for window in [self.list, self.tooltip] {
+                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            }
+        }
+        Ok(())
+    }
+
+    fn update_hover(&mut self) {
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            return;
+        }
+        let mut local = cursor;
+        let bounds = client_rect(self.list);
+        if !unsafe { ScreenToClient(self.list, &mut local) }.as_bool() || !inside(bounds, local) {
+            self.clear_hover();
+            return;
+        }
+        let hit = send(
+            self.list,
+            LB_ITEMFROMPOINT,
+            0,
+            (local.x as u16 as u32 | ((local.y as u16 as u32) << 16)) as isize,
+        ) as u32;
+        let Some(entry) = self
+            .entries
+            .get(hit as u16 as usize)
+            .filter(|_| hit >> 16 == 0)
+        else {
+            self.clear_hover();
+            return;
+        };
+        let mut row = RECT::default();
+        if send(
+            self.list,
+            LB_GETITEMRECT,
+            hit as u16 as usize,
+            &mut row as *mut RECT as isize,
+        ) < 0
+            || !inside(row, local)
+        {
+            self.clear_hover();
+            return;
+        }
+        let (id, kind) = (entry.id, entry.kind);
+        let now = Instant::now();
+        if !self.hover.is_some_and(|(current, _)| current == id) {
+            self.clear_hover();
+            self.hover = Some((id, now));
+        } else if self.detail.is_none()
+            && self
+                .hover
+                .is_some_and(|(_, since)| now - since >= Duration::from_millis(475))
+            && let Err(error) = self.open_detail(id, kind, cursor)
+        {
+            self.error(error);
+        }
+    }
+
+    fn open_detail(&mut self, id: i64, kind: Kind, cursor: POINT) -> Result<()> {
+        let work = work_area(cursor)?;
+        let content = if kind == Kind::Image {
+            let padding = self.detail_padding();
+            let limit = [
+                (work.right - work.left - padding).max(1) as usize,
+                (work.bottom - work.top - padding).max(1) as usize,
+            ];
+            self.thumbnails.request_detail(Some((id, limit)));
+            DetailContent::Image
+        } else {
+            DetailContent::Text(
                 self.store
                     .text_preview(id, kind)
-                    .map_err(|error| format!("无法预览：{error:#}")),
-            ));
-        }
-        match &self.details.as_ref().expect("预览已加载").1 {
-            Ok(text) | Err(text) => text,
-        }
+                    .unwrap_or_else(|error| format!("无法预览：{error:#}")),
+            )
+        };
+        self.detail = Some(Detail {
+            cursor,
+            work,
+            content,
+        });
+        self.show_detail()
     }
 
-    fn start_paste(&mut self) -> Result<()> {
-        let Some(id) = self.selected_id() else {
+    fn detail_padding(&self) -> i32 {
+        px(self.main, 18)
+    }
+
+    fn show_detail(&self) -> Result<()> {
+        let Some(detail) = &self.detail else {
             return Ok(());
         };
-        let content = self.store.content(id)?;
-        if let ClipboardWrite::Files(paths) = &content {
-            ensure!(
-                paths.iter().all(|path| path.exists()),
-                "剪贴板中的一个或多个文件已不存在"
-            );
-        }
-        self.target.activate()?;
-        self.paste = Some((content, Instant::now() + Duration::from_millis(600)));
+        let size = match (&detail.content, self.thumbnails.detail()) {
+            (DetailContent::Image, Some(Ok(image))) => {
+                let padding = self.detail_padding();
+                [image.width + padding, image.height + padding]
+            }
+            (DetailContent::Image, _) => [px(self.main, 210), px(self.main, 50)],
+            _ => [px(self.main, 296), px(self.main, 147)],
+        };
+        let mut panel = RECT::default();
+        unsafe { GetWindowRect(self.main, &mut panel)? };
+        resize(
+            self.tooltip,
+            detail_bounds(detail.cursor, detail.work, panel, size, px(self.main, 8)),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )?;
+        let _ = unsafe { InvalidateRect(Some(self.tooltip), None, false) };
         Ok(())
     }
 
-    fn finish_paste(&mut self, ctx: &egui::Context) -> Result<()> {
-        let Some((_, deadline)) = self.paste.as_ref() else {
-            return Ok(());
-        };
-        if self.target.is_active() && !modifiers_held() {
-            let (content, _) = self.paste.take().expect("粘贴已进入执行阶段");
-            let clipboard = create_clipboard();
-            write_local_history_replay(&content).context("无法把条目写入剪贴板")?;
-            let sequence = clipboard.sequence();
-            ensure!(
-                clipboard.is_local_history_replay()?,
-                "剪贴板已被其他程序更新，未发送粘贴"
-            );
-            ensure!(
-                self.target.is_active() && !modifiers_held() && clipboard.sequence() == sequence,
-                "焦点、修饰键或剪贴板已变化，未发送粘贴"
-            );
-            send_paste()?;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        } else if Instant::now() >= *deadline {
-            self.paste = None;
-            bail!("未能恢复原窗口焦点，或修饰键仍按住，未执行粘贴");
+    fn clear_hover(&mut self) {
+        self.hover = None;
+        self.thumbnails.request_detail(None);
+        if self.detail.take().is_some() {
+            let _ = unsafe { ShowWindow(self.tooltip, SW_HIDE) };
+        }
+    }
+
+    fn paint(&self, window: HWND, dc: HDC) {
+        let mut bounds = client_rect(window);
+        fill(dc, bounds, rgb(238, 238, 238));
+        if window == self.tooltip {
+            fill(dc, bounds, rgb(255, 255, 255));
+            bounds.left += px(self.main, 8);
+            bounds.top += px(self.main, 7);
+            bounds.right -= px(self.main, 8);
+            bounds.bottom -= px(self.main, 7);
+            match self.detail.as_ref().map(|detail| &detail.content) {
+                Some(DetailContent::Image) => match self.thumbnails.detail() {
+                    Some(Ok(image)) => draw_image(dc, bounds, image),
+                    Some(Err(error)) => draw_text(
+                        dc,
+                        self.font,
+                        error,
+                        bounds,
+                        rgb(30, 30, 30),
+                        DT_WORDBREAK | DT_NOPREFIX,
+                    ),
+                    None => draw_text(
+                        dc,
+                        self.font,
+                        "正在读取预览…",
+                        bounds,
+                        rgb(90, 90, 90),
+                        DT_NOPREFIX,
+                    ),
+                },
+                Some(DetailContent::Text(text)) => draw_text(
+                    dc,
+                    self.font,
+                    text,
+                    bounds,
+                    rgb(30, 30, 30),
+                    DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                ),
+                None => (),
+            }
         } else {
-            ctx.request_repaint_after(Duration::from_millis(20));
-        }
-        Ok(())
-    }
-}
-
-impl eframe::App for Panel {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.paste.is_some() {
-            if let Err(error) = self.finish_paste(ctx) {
-                self.error = Some(format!("{error:#}"));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-            return;
-        }
-        let focused = ctx.input(|input| input.focused);
-        if focused {
-            self.was_focused = true;
-        } else if self.was_focused && self.error.is_none() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
-        }
-        let updated = self.store.version().and_then(|version| {
-            if self.version != Some(version) {
-                self.reload(true)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = updated {
-            self.error = Some(format!("无法读取本地历史：{error:#}"));
-            self.selected = None;
-            self.entries.clear();
-            self.version = None;
-        }
-        ctx.request_repaint_after(Duration::from_millis(220));
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let (escape, up, down, enter) = ui.input_mut(|input| {
-            let mut ime = self.composing;
-            for event in &input.events {
-                match event {
-                    Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                        ime = true;
-                        self.composing = !text.is_empty();
-                    }
-                    Event::Ime(ImeEvent::Commit(_)) => {
-                        ime = true;
-                        self.composing = false;
-                    }
-                    _ => (),
-                }
-            }
-            let mut pressed = |key| {
-                if ime {
-                    0
-                } else {
-                    input.count_and_consume_key(Modifiers::NONE, key)
-                }
-            };
-            (
-                pressed(Key::Escape) != 0,
-                pressed(Key::ArrowUp),
-                pressed(Key::ArrowDown),
-                pressed(Key::Enter) != 0,
-            )
-        });
-        if escape && self.paste.is_none() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-            return;
-        }
-        let ctx = ui.ctx().clone();
-        let mut paste = enter;
-
-        egui::Panel::top("quick-header")
-            .exact_size(26.0)
-            .frame(egui::Frame::new().fill(egui::Color32::from_gray(233)))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let title_width = (ui.available_width() - 33.0).max(0.0);
-                    let (rect, drag) =
-                        ui.allocate_exact_size(egui::vec2(title_width, 26.0), egui::Sense::drag());
-                    ui.painter().text(
-                        rect.left_center() + egui::vec2(9.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        "本地剪贴板",
-                        egui::FontId::proportional(13.0),
-                        egui::Color32::from_gray(61),
-                    );
-                    if drag.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                    if ui
-                        .add_sized([25.0, 24.0], egui::Button::new("×").frame(false))
-                        .on_hover_text("关闭面板")
-                        .clicked()
-                    {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                });
-            });
-
-        egui::Panel::bottom("quick-footer")
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_gray(238))
-                    .inner_margin(7),
-            )
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 52.0).max(48.0);
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("搜索文本或文件名…")
-                            .desired_width(width),
-                    );
-                    if self.focus_search {
-                        search.request_focus();
-                        self.focus_search = false;
-                    }
-                    if search.changed() {
-                        self.error = self
-                            .reload(false)
-                            .err()
-                            .map(|error| format!("无法搜索：{error:#}"));
-                        if self.error.is_some() {
-                            self.selected = None;
-                            self.entries.clear();
-                            self.version = None;
-                        }
-                    }
-                    paste |= ui
-                        .add_enabled(
-                            self.selected.is_some() && self.paste.is_none(),
-                            egui::Button::new("粘贴"),
-                        )
-                        .clicked();
-                });
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-            });
-
-        if (up != 0 || down != 0)
-            && let Some(index) = self.selected
-        {
-            self.selected = Some(
-                index
-                    .saturating_add(down)
-                    .saturating_sub(up)
-                    .min(self.entries.len() - 1),
+            bounds.left += px(self.main, 8);
+            bounds.bottom = px(self.main, TITLE);
+            draw_text(
+                dc,
+                self.font,
+                "本地剪贴板",
+                bounds,
+                rgb(60, 60, 60),
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
-            self.scroll_selected = true;
         }
+    }
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(egui::Color32::from_gray(250)))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut list = egui::ScrollArea::vertical().auto_shrink([false, false]);
-                if std::mem::take(&mut self.scroll_selected)
-                    && let Some(selected) = self.selected
-                {
-                    let top = selected as f32 * ROW_HEIGHT;
-                    let bottom = top + ROW_HEIGHT;
-                    let height = ui.available_height();
-                    let offset = self.scroll_offset.max(bottom - height).min(top);
-                    list = list.vertical_scroll_offset(offset.max(0.0));
-                }
-                if self.entries.is_empty() {
-                    ui.add_space(18.0);
-                    ui.vertical_centered(|ui| {
-                        ui.weak(if self.query.trim().is_empty() {
-                            "复制文本、图片或文件后会显示在这里"
-                        } else {
-                            "没有匹配的条目"
-                        })
-                    });
-                }
-                let result = list.show_rows(ui, ROW_HEIGHT, self.entries.len(), |ui, range| {
-                    let visible = self.entries[range.clone()]
-                        .iter()
-                        .filter(|entry| entry.kind == Kind::Image)
-                        .map(|entry| entry.id)
-                        .collect();
-                    if let Err(error) = self.thumbnails.show_rows(visible, &ctx) {
-                        self.error = Some(format!("无法加载图片预览：{error:#}"));
-                    }
-                    for index in range {
-                        let entry = &self.entries[index];
-                        let id = entry.id;
-                        let kind = entry.kind;
-                        let image = self.thumbnails.get(id);
-                        let response = history_row(
-                            ui,
-                            index,
-                            entry,
-                            self.selected == Some(index),
-                            image.and_then(|result| result.as_ref().ok()),
-                        );
-                        if response.clicked() || response.double_clicked() {
-                            self.selected = Some(index);
-                            self.focus_search = !response.double_clicked();
-                            paste |= response.double_clicked();
-                        }
-                        response.on_hover_ui(|ui| {
-                            ui.set_max_width(300.0);
-                            ui.weak(format!("{} · 第 {} 条", kind.label(), index + 1));
-                            if kind == Kind::Image {
-                                match self.thumbnails.get(id) {
-                                    Some(Ok(texture)) => {
-                                        ui.add(egui::Image::from_texture(texture));
-                                    }
-                                    Some(Err(error)) => {
-                                        ui.label(error);
-                                    }
-                                    None => {
-                                        ui.weak("正在读取预览…");
-                                    }
-                                }
-                            } else {
-                                ui.label(self.hover_text(id, kind));
-                            }
-                        });
-                    }
-                });
-                self.scroll_offset = result.state.clamped_offset().y;
-            });
+    fn draw_close(&self, item: &DRAWITEMSTRUCT) {
+        let background = if item.itemState.0 & ODS_SELECTED.0 != 0 {
+            rgb(219, 219, 219)
+        } else {
+            rgb(238, 238, 238)
+        };
+        fill(item.hDC, item.rcItem, background);
+        draw_text(
+            item.hDC,
+            self.font,
+            "×",
+            item.rcItem,
+            rgb(38, 38, 38),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+        );
+    }
 
-        if paste && self.paste.is_none() {
-            self.error = self.start_paste().err().map(|error| format!("{error:#}"));
-            ctx.request_repaint();
+    fn draw_row(&self, item: &DRAWITEMSTRUCT) {
+        let Some(entry) = self.entries.get(item.itemID as usize) else {
+            return;
+        };
+        let dc = item.hDC;
+        let rect = item.rcItem;
+        let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let background = if selected {
+            rgb(219, 232, 249)
+        } else if item.itemID.is_multiple_of(2) {
+            rgb(255, 255, 255)
+        } else {
+            rgb(245, 245, 245)
+        };
+        fill(dc, rect, background);
+        let pad = |n| px(self.main, n);
+        let gutter = rect.left + pad(23);
+        draw_text(
+            dc,
+            self.font,
+            &(item.itemID + 1).to_string(),
+            RECT {
+                right: gutter,
+                ..rect
+            },
+            rgb(105, 105, 105),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+        );
+        fill(
+            dc,
+            RECT {
+                left: gutter,
+                right: gutter + 1,
+                ..rect
+            },
+            rgb(218, 218, 218),
+        );
+        let mut left = gutter + pad(9);
+        if let Some(Ok(image)) = self.thumbnails.get(entry.id) {
+            draw_image(
+                dc,
+                RECT {
+                    left,
+                    right: left + pad(55),
+                    top: rect.top + pad(4),
+                    bottom: rect.bottom - pad(4),
+                },
+                image,
+            );
+            left += pad(63);
+        }
+        draw_text(
+            dc,
+            self.font,
+            &row_label(entry),
+            RECT {
+                left,
+                right: rect.right - pad(9),
+                ..rect
+            },
+            rgb(26, 26, 26),
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+
+    fn error(&self, error: anyhow::Error) {
+        let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(format!("{error:#}"))) };
+        let _ = unsafe { ShowWindow(self.status, SW_SHOWNA) };
+        self.layout();
+    }
+
+    fn dismiss(&self) {
+        let _ = unsafe { PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if !self.font.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
         }
     }
 }
 
-fn history_row(
-    ui: &mut egui::Ui,
-    index: usize,
-    entry: &Entry,
-    selected: bool,
-    image: Option<&egui::TextureHandle>,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), ROW_HEIGHT),
-        egui::Sense::click(),
-    );
-    let painter = ui.painter().with_clip_rect(rect);
-    let background = if selected {
-        ui.visuals().selection.bg_fill
-    } else if response.hovered() {
-        egui::Color32::from_rgb(233, 239, 248)
-    } else if index.is_multiple_of(2) {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::from_gray(245)
-    };
-    painter.rect_filled(rect, 0.0, background);
-    let gutter = rect.left() + 23.0;
-    painter.line_segment(
-        [
-            egui::pos2(gutter, rect.top()),
-            egui::pos2(gutter, rect.bottom()),
-        ],
-        egui::Stroke::new(0.5, egui::Color32::from_gray(218)),
-    );
-    painter.text(
-        egui::pos2(rect.left() + 11.5, rect.center().y),
-        egui::Align2::CENTER_CENTER,
-        index + 1,
-        egui::FontId::monospace(10.5),
-        egui::Color32::from_gray(108),
-    );
-    let mut left = gutter + 9.0;
-    if let Some(texture) = image {
-        let size = texture.resolution_vec2();
-        let scale = (55.0 / size.x).min(36.0 / size.y);
-        let image_rect =
-            egui::Rect::from_center_size(egui::pos2(left + 27.5, rect.center().y), size * scale);
-        painter.image(
-            texture.id(),
-            image_rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-        left += 63.0;
+fn child(parent: HWND, class: PCWSTR, title: PCWSTR, id: u16, style: WINDOW_STYLE) -> Result<HWND> {
+    Ok(unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            title,
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(usize::from(id) as *mut _)),
+            None,
+            None,
+        )
+    }?)
+}
+
+fn send(window: HWND, msg: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(window, msg, Some(WPARAM(w)), Some(LPARAM(l))) }.0
+}
+
+fn ime_composing(window: HWND) -> bool {
+    let context = unsafe { ImmGetContext(window) };
+    if context.is_invalid() {
+        return false;
     }
-    let label = match entry.kind {
-        Kind::Text if entry.summary.is_empty() => "（空白文本）".to_owned(),
+    let composing = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) } > 0;
+    let _ = unsafe { ImmReleaseContext(window, context) };
+    composing
+}
+
+fn row_label(entry: &Entry) -> String {
+    match entry.kind {
+        Kind::Text if entry.summary.is_empty() => "（空白文本）".into(),
         Kind::Text => entry.summary.clone(),
         _ => format!("{}  {}", entry.kind.label(), entry.summary),
-    };
-    response
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
-    let mut job = egui::text::LayoutJob::simple(
-        label,
-        egui::FontId::proportional(14.0),
-        egui::Color32::from_gray(26),
-        (rect.right() - left - 9.0).max(0.0),
-    );
-    job.wrap.max_rows = 2;
-    let text = painter.layout_job(job);
-    painter.galley(
-        egui::pos2(left, rect.center().y - text.size().y * 0.5),
-        text,
-        egui::Color32::from_gray(26),
-    );
-    response
+    }
 }
 
-struct PasteTarget {
-    window: HWND,
-    thread: u32,
-    focus: Option<HWND>,
+fn px(window: HWND, value: i32) -> i32 {
+    (value * unsafe { GetDpiForWindow(window) } as i32 + 48) / 96
 }
-
-impl PasteTarget {
-    fn new(window: HWND) -> Result<Self> {
-        let thread = unsafe { GetWindowThreadProcessId(window, None) };
-        ensure!(thread != 0, "打开面板前的窗口已关闭");
-        let focus = focused_control(thread);
-        Ok(Self {
+fn inside(rect: RECT, p: POINT) -> bool {
+    p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
+}
+fn client_rect(window: HWND) -> RECT {
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut rect) };
+    rect
+}
+fn resize(window: HWND, rc: RECT, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+    Ok(unsafe {
+        SetWindowPos(
             window,
-            thread,
-            focus,
-        })
-    }
-
-    fn activate(&self) -> Result<()> {
-        let thread = unsafe { GetWindowThreadProcessId(self.window, None) };
-        ensure!(thread == self.thread, "原窗口已关闭，未执行粘贴");
-        // 跨线程激活可能异步完成，只有实际恢复焦点后才写入剪贴板。
-        let _ = unsafe { SetForegroundWindow(self.window) };
-        Ok(())
-    }
-
-    fn is_active(&self) -> bool {
-        (unsafe { GetForegroundWindow() }) == self.window
-            && (unsafe { GetWindowThreadProcessId(self.window, None) }) == self.thread
-            && self
-                .focus
-                .is_none_or(|hwnd| focused_control(self.thread) == Some(hwnd))
-    }
+            None,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            flags,
+        )
+    }?)
 }
 
-fn focused_control(thread: u32) -> Option<HWND> {
-    let mut info = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
+fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+    COLORREF(r | (g << 8) | (b << 16))
+}
+fn fill(dc: HDC, rect: RECT, color: COLORREF) {
+    let brush = unsafe { CreateSolidBrush(color) };
+    unsafe {
+        FillRect(dc, &rect, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+fn draw_text(
+    dc: HDC,
+    font: HFONT,
+    text: &str,
+    mut rect: RECT,
+    color: COLORREF,
+    format: DRAW_TEXT_FORMAT,
+) {
+    let mut text: Vec<_> = text.encode_utf16().collect();
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, color);
+        DrawTextW(dc, &mut text, &mut rect, format);
+        let _ = SelectObject(dc, old);
+    }
+}
+fn draw_image(dc: HDC, rect: RECT, image: &Thumbnail) {
+    let scale = (f64::from(rect.right - rect.left) / f64::from(image.width))
+        .min(f64::from(rect.bottom - rect.top) / f64::from(image.height))
+        .min(1.0);
+    let width = (scale * f64::from(image.width)).round() as i32;
+    let height = (scale * f64::from(image.height)).round() as i32;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: image.width,
+            biHeight: -image.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
-    (!info.hwndFocus.is_invalid()).then_some(info.hwndFocus)
-}
-
-fn modifiers_held() -> bool {
-    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .into_iter()
-        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
-}
-
-fn send_paste() -> Result<()> {
-    let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
+    let _ = unsafe {
+        StretchDIBits(
+            dc,
+            rect.left + (rect.right - rect.left - width) / 2,
+            rect.top + (rect.bottom - rect.top - height) / 2,
+            width,
+            height,
+            0,
+            0,
+            image.width,
+            image.height,
+            Some(image.pixels.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        )
     };
-    let v = VIRTUAL_KEY(b'V' as u16);
-    let events = [
-        key(VK_CONTROL, Default::default()),
-        key(v, Default::default()),
-        key(v, KEYEVENTF_KEYUP),
-        key(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-    let sent = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
-    if sent != events.len() as u32 {
-        if sent != 0 {
-            unsafe { SendInput(&events[2..], size_of::<INPUT>() as i32) };
-        }
-        bail!("Windows 未接受自动粘贴（目标可能以管理员权限运行）；条目已放入剪贴板");
-    }
-    Ok(())
 }

@@ -5,24 +5,36 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 use super::store::Store;
 
 const SIZE: [usize; 2] = [256, 144];
 
+pub(super) struct Thumbnail {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
+}
+
 pub(super) struct Thumbnails {
     path: PathBuf,
     visible: Vec<i64>,
-    images: HashMap<i64, Result<TextureHandle, String>>,
+    images: HashMap<i64, Result<Thumbnail, String>>,
+    detail_request: Option<Request>,
+    detail: Option<Result<Thumbnail, String>>,
+    dirty: bool,
     worker: Option<Worker>,
 }
 
-type Thumbnail = (i64, Result<ColorImage>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Row(i64),
+    Detail(i64, [usize; 2]),
+}
 
 struct Worker {
-    requests: Sender<Vec<i64>>,
-    results: Receiver<Thumbnail>,
+    requests: Sender<Vec<Request>>,
+    results: Receiver<(Request, Result<Thumbnail>)>,
 }
 
 impl Thumbnails {
@@ -31,24 +43,67 @@ impl Thumbnails {
             path,
             visible: Vec::new(),
             images: HashMap::new(),
+            detail_request: None,
+            detail: None,
+            dirty: false,
             worker: None,
         }
     }
 
-    pub fn get(&self, id: i64) -> Option<&Result<TextureHandle, String>> {
+    pub fn get(&self, id: i64) -> Option<&Result<Thumbnail, String>> {
         self.images.get(&id)
     }
 
-    pub fn show_rows(&mut self, visible: Vec<i64>, ctx: &egui::Context) -> Result<()> {
+    pub fn request_detail(&mut self, detail: Option<(i64, [usize; 2])>) {
+        let request = detail.map(|(id, limit)| Request::Detail(id, limit));
+        if self.detail_request != request {
+            self.detail_request = request;
+            self.detail = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn detail(&self) -> Option<&Result<Thumbnail, String>> {
+        self.detail.as_ref()
+    }
+
+    pub fn refresh(&mut self, visible: Vec<i64>) -> Result<bool> {
         if self.visible != visible {
             self.images.retain(|id, _| visible.contains(id));
-            let pending: Vec<_> = visible
-                .iter()
-                .copied()
-                .filter(|id| !self.images.contains_key(id))
-                .collect();
+            self.visible = visible;
+            self.dirty = true;
+        }
+        let mut changed = false;
+        if let Some(worker) = &self.worker {
+            for (request, result) in worker.results.try_iter() {
+                let result = result.map_err(|error| format!("无法预览图片：{error:#}"));
+                match request {
+                    Request::Row(id) if self.visible.contains(&id) => {
+                        self.images.insert(id, result);
+                        changed = true;
+                    }
+                    Request::Detail(..) if self.detail_request == Some(request) => {
+                        self.detail = Some(result);
+                        changed = true;
+                    }
+                    _ => (),
+                }
+            }
+        }
+        if self.dirty {
+            let mut pending = Vec::new();
+            if self.detail.is_none() {
+                pending.extend(self.detail_request);
+            }
+            pending.extend(
+                self.visible
+                    .iter()
+                    .copied()
+                    .filter(|id| !self.images.contains_key(id))
+                    .map(Request::Row),
+            );
             if self.worker.is_none() && !pending.is_empty() {
-                self.worker = Some(Worker::start(self.path.clone(), ctx.clone())?);
+                self.worker = Some(Worker::start(self.path.clone())?);
             }
             if let Some(worker) = &self.worker {
                 worker
@@ -56,29 +111,15 @@ impl Thumbnails {
                     .send(pending)
                     .context("图片预览线程已退出")?;
             }
-            self.visible = visible;
+            self.dirty = false;
         }
-        if let Some(worker) = &self.worker {
-            for (id, result) in worker.results.try_iter() {
-                if self.visible.contains(&id) {
-                    self.images.insert(
-                        id,
-                        result
-                            .map(|image| {
-                                ctx.load_texture("local-clip-thumb", image, TextureOptions::LINEAR)
-                            })
-                            .map_err(|error| format!("无法预览图片：{error:#}")),
-                    );
-                }
-            }
-        }
-        Ok(())
+        Ok(changed)
     }
 }
 
 impl Worker {
-    fn start(path: PathBuf, ctx: egui::Context) -> Result<Self> {
-        let (requests, work) = mpsc::channel::<Vec<i64>>();
+    fn start(path: PathBuf) -> Result<Self> {
+        let (requests, work) = mpsc::channel::<Vec<Request>>();
         let (ready, results) = mpsc::channel();
         thread::Builder::new()
             .name("clipboard-thumbnails".into())
@@ -96,29 +137,29 @@ impl Worker {
                     if let Some(next) = work.try_iter().last() {
                         pending = next.into_iter().rev().collect();
                     }
-                    let Some(id) = pending.pop() else {
+                    let Some(request) = pending.pop() else {
                         continue;
+                    };
+                    let (id, limit) = match request {
+                        Request::Row(id) => (id, SIZE),
+                        Request::Detail(id, limit) => (id, limit),
                     };
                     let image = match &store {
                         Ok(store) => store.payload(id).and_then(|blob| {
-                            thumbnail(BufReader::with_capacity(16 * 1024, blob), SIZE)
+                            thumbnail(BufReader::with_capacity(16 * 1024, blob), limit)
                         }),
                         Err(error) => Err(anyhow!("无法打开本地预览库：{error:#}")),
                     };
-                    if ready.send((id, image)).is_err() {
+                    if ready.send((request, image)).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
                 }
             })?;
         Ok(Self { requests, results })
     }
 }
 
-fn thumbnail(
-    input: impl BufRead + Seek,
-    [max_width, max_height]: [usize; 2],
-) -> Result<ColorImage> {
+fn thumbnail(input: impl BufRead + Seek, [max_width, max_height]: [usize; 2]) -> Result<Thumbnail> {
     let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
@@ -135,7 +176,7 @@ fn thumbnail(
         out_height = max_height;
     }
     let channels = reader.output_color_type().0.samples();
-    let mut rgba = Vec::with_capacity(out_width * out_height * 4);
+    let mut pixels = Vec::with_capacity(out_width * out_height * 4);
     let mut y = 0;
     // 逐行解码并采样，只保留小图，而不是分配一份全尺寸 RGBA。
     for source_y in 0..height {
@@ -145,30 +186,75 @@ fn thumbnail(
         }
         for x in 0..out_width {
             let offset = ((2 * x + 1) * width / (2 * out_width)) * channels;
-            let pixels = &row.data()[offset..offset + channels];
-            let pixel = match pixels {
+            let source = &row.data()[offset..offset + channels];
+            let pixel = match source {
                 [gray] => [*gray, *gray, *gray, 255],
                 [gray, alpha] => [*gray, *gray, *gray, *alpha],
                 [r, g, b] => [*r, *g, *b, 255],
                 [r, g, b, a] => [*r, *g, *b, *a],
                 _ => unreachable!("PNG 输出的通道数受格式约束"),
             };
-            rgba.extend_from_slice(&pixel);
+            let [r, g, b, alpha] = pixel.map(u16::from);
+            let on_white = |c| ((c * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            pixels.extend_from_slice(&[on_white(b), on_white(g), on_white(r), alpha as u8]);
         }
         y += 1;
         if y == out_height {
             break;
         }
     }
-    Ok(ColorImage::from_rgba_unmultiplied(
-        [out_width, out_height],
-        &rgba,
-    ))
+    Ok(Thumbnail {
+        width: out_width as i32,
+        height: out_height as i32,
+        pixels,
+    })
 }
 
 #[cfg(test)]
 #[test]
-fn thumbnail_preserves_shape_order_and_alpha() -> Result<()> {
+fn hover_uses_original_resolution_independent_of_row_thumbnail() -> Result<()> {
+    use std::time::{Duration, Instant};
+    use syncclipboard::client::clipboard::ClipboardSnapshot;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.db");
+    let (width, height) = (1177, 197);
+    let mut store = Store::open(&path)?;
+    store.record(ClipboardSnapshot::Image {
+        width,
+        height,
+        rgba: [0, 80, 220, 255].repeat(width * height),
+    })?;
+    let id = store.entries("")?[0].id;
+    let mut previews = Thumbnails::new(path);
+    previews.request_detail(Some((id, [1920, 1080])));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (previews.detail().is_none() || previews.get(id).is_none()) && Instant::now() < deadline {
+        previews.refresh(vec![id])?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    let preview = previews
+        .detail()
+        .and_then(|image| image.as_ref().ok())
+        .context("没有生成详细预览")?;
+    let row = previews
+        .get(id)
+        .and_then(|image| image.as_ref().ok())
+        .context("没有生成行内缩略图")?;
+    assert_eq!(
+        (preview.width, preview.height),
+        (width as i32, height as i32)
+    );
+    assert_eq!(row.width, SIZE[0] as i32);
+    previews.request_detail(None);
+    assert!(previews.detail().is_none());
+    assert!(previews.get(id).is_some());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn thumbnail_preserves_shape_order_and_blends_alpha_for_gdi() -> Result<()> {
     use image::ImageEncoder;
     let mut data = Vec::new();
     let pixels = [
@@ -181,13 +267,7 @@ fn thumbnail_preserves_shape_order_and_alpha() -> Result<()> {
         image::ExtendedColorType::Rgba8,
     )?;
     let image = thumbnail(std::io::Cursor::new(data), [2, 4])?;
-    assert_eq!(image.resolution(), [2, 1]);
-    assert_eq!(
-        image.pixels(),
-        [
-            egui::Color32::from_rgba_unmultiplied(255, 0, 0, 128),
-            egui::Color32::from_rgba_unmultiplied(0, 0, 255, 64)
-        ]
-    );
+    assert_eq!((image.width, image.height), (2, 1));
+    assert_eq!(image.pixels, [127, 127, 255, 128, 255, 191, 191, 64]);
     Ok(())
 }

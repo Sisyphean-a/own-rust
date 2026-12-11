@@ -1,23 +1,33 @@
-use anyhow::{Context, Result, bail, ensure};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use anyhow::{Context, Result, ensure};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetPhysicalCursorPos, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+};
 
 pub(super) const PANEL_SIZE: [i32; 2] = [370, 400];
 const CURSOR_GAP: i32 = 8;
 const BASE_DPI: i32 = 96;
 
-pub(super) fn place_at_cursor(cc: &eframe::CreationContext<'_>, [x, y]: [i32; 2]) -> Result<()> {
-    let handle = cc.window_handle().context("无法取得本地面板的窗口句柄")?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        bail!("本地面板不是 Windows 窗口");
-    };
-    let window = HWND(handle.hwnd.get() as *mut _);
-    let cursor = POINT { x, y };
+pub(super) fn snapshot_cursor() -> Result<POINT> {
+    // 混合缩放下，托盘线程必须先进入逐屏 DPI 上下文，否则鼠标坐标可能被虚拟化。
+    let original =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    ensure!(!original.0.is_null(), "无法在逐屏 DPI 上下文中读取鼠标位置");
+    let mut cursor = POINT::default();
+    let read = unsafe { GetPhysicalCursorPos(&mut cursor) };
+    let restored = unsafe { SetThreadDpiAwarenessContext(original) };
+    ensure!(!restored.0.is_null(), "无法恢复托盘线程的 DPI 上下文");
+    read.context("无法读取鼠标位置")?;
+    Ok(cursor)
+}
+
+pub(super) fn work_area(cursor: POINT) -> Result<RECT> {
     let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -32,8 +42,13 @@ pub(super) fn place_at_cursor(cc: &eframe::CreationContext<'_>, [x, y]: [i32; 2]
         work.left < work.right && work.top < work.bottom,
         "显示器工作区无效"
     );
+    Ok(work)
+}
 
-    // eframe 首帧前隐藏窗口；先移到目标屏，再用窗口在该屏的实际 DPI 校正。
+pub(super) fn place_at_cursor(window: HWND, [x, y]: [i32; 2]) -> Result<()> {
+    let cursor = POINT { x, y };
+    let work = work_area(cursor)?;
+    // 在显示前移到目标屏，再用该屏的实际 DPI 校正。
     let initial_dpi = window_dpi(window)?;
     move_to(window, panel_bounds(cursor, work, initial_dpi))?;
     let monitor_dpi = window_dpi(window)?;
@@ -76,6 +91,34 @@ fn panel_bounds(cursor: POINT, work: RECT, dpi: i32) -> RECT {
         top,
         right: left + width,
         bottom: top + height,
+    }
+}
+
+pub(super) fn detail_bounds(
+    cursor: POINT,
+    work: RECT,
+    panel: RECT,
+    [width, height]: [i32; 2],
+    gap: i32,
+) -> RECT {
+    let width = width.min(work.right - work.left);
+    let height = height.min(work.bottom - work.top);
+    let right = panel.right + gap;
+    let left = panel.left - gap - width;
+    let x = if right + width <= work.right {
+        right
+    } else if left >= work.left {
+        left
+    } else {
+        next_to(cursor.x, work.left, work.right, width, gap)
+    }
+    .clamp(work.left, work.right - width);
+    let y = next_to(cursor.y, work.top, work.bottom, height, gap);
+    RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
     }
 }
 
