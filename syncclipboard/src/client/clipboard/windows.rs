@@ -44,45 +44,10 @@ pub(super) fn read() -> Result<ClipboardSnapshot> {
     Ok(ClipboardSnapshot::Empty)
 }
 
-pub(super) fn write(content: &ClipboardWrite) -> Result<()> {
-    match content {
-        ClipboardWrite::Text(text) => {
-            let mut clipboard = arboard::Clipboard::new().context("无法打开系统剪贴板")?;
-            clipboard
-                .set_text(text.clone())
-                .context("写入剪贴板文本失败")?;
-            Ok(())
-        }
-        ClipboardWrite::ImagePng(bytes) => {
-            let image = image::load_from_memory(bytes)
-                .context("无法解码剪贴板图片")?
-                .to_rgba8();
-            let (width, height) = image.dimensions();
-            let mut clipboard = arboard::Clipboard::new().context("无法打开系统剪贴板")?;
-            clipboard
-                .set_image(arboard::ImageData {
-                    width: width as usize,
-                    height: height as usize,
-                    bytes: image.into_raw().into(),
-                })
-                .context("写入剪贴板图片失败")?;
-            Ok(())
-        }
-        ClipboardWrite::Files(files) => write_files(files),
-        ClipboardWrite::FilesWithImage { files, image } => {
-            let mut formats = vec![(CF_HDROP_FORMAT, build_dropfiles_payload(files))];
-            append_image_formats(&mut formats, image)?;
-            replace_clipboard(&formats)
-        }
-        ClipboardWrite::Empty => Ok(()),
-    }
-}
-
-const SYNC_FORMAT: PCWSTR = w!("SyncClipboard.RemoteWrite");
 const REPLAY_FORMAT: PCWSTR = w!("SyncClipboard.LocalHistoryReplay");
 
-pub(super) fn write_synced(content: &ClipboardWrite) -> Result<()> {
-    write_tagged(content, SYNC_FORMAT, false)
+pub(super) fn write(content: &ClipboardWrite) -> Result<()> {
+    write_formats(content, false)
 }
 
 pub(super) fn is_local_history_replay() -> Result<bool> {
@@ -91,13 +56,12 @@ pub(super) fn is_local_history_replay() -> Result<bool> {
 
 #[cfg(feature = "gui")]
 pub fn write_local_history_replay(content: &ClipboardWrite) -> Result<()> {
-    write_tagged(content, REPLAY_FORMAT, true)
+    write_formats(content, true)
 }
 
 #[cfg(feature = "gui")]
 pub fn read_for_local_history() -> Result<ClipboardSnapshot> {
     if is_local_history_replay()?
-        || has_format(SYNC_FORMAT)?
         || has_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?
         || windows_history_excluded()?
         || read_move_effect()?
@@ -148,15 +112,11 @@ fn clipboard_dword(name: PCWSTR) -> Result<Option<u32>> {
     }
 }
 
-fn write_tagged(
-    content: &ClipboardWrite,
-    origin: PCWSTR,
-    exclude_from_monitors: bool,
-) -> Result<()> {
-    let marker = registered_format(origin)?;
-    // 标记和载荷必须在同一次 OpenClipboard 中提交，避免并发观察者读到无标记的载荷。
-    let mut formats: Vec<(u32, Vec<u8>)> = vec![(marker, vec![1])];
-    if exclude_from_monitors {
+fn write_formats(content: &ClipboardWrite, replay: bool) -> Result<()> {
+    let mut formats = Vec::new();
+    if replay {
+        // 回贴标记和载荷一起提交，避免被当作一次新的复制。
+        formats.push((registered_format(REPLAY_FORMAT)?, vec![1]));
         formats.push((
             registered_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
             0u32.to_le_bytes().to_vec(),
@@ -376,13 +336,6 @@ fn build_dropfiles_payload(files: &[PathBuf]) -> Vec<u8> {
         );
     }
     payload
-}
-
-fn write_files(files: &[PathBuf]) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    replace_clipboard(&[(CF_HDROP_FORMAT, build_dropfiles_payload(files))])
 }
 
 struct ClipboardLock;

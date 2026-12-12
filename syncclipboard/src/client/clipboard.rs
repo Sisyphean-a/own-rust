@@ -61,9 +61,6 @@ pub trait Clipboard: Send + Sync {
         })
     }
     fn write(&self, content: &ClipboardWrite) -> Result<()>;
-    fn write_synced(&self, content: &ClipboardWrite) -> Result<()> {
-        self.write(content)
-    }
     fn is_local_history_replay(&self) -> Result<bool> {
         Ok(false)
     }
@@ -106,11 +103,6 @@ impl Clipboard for SystemClipboard {
         return platform::write(content);
         #[cfg(not(windows))]
         self.write_arboard(content)
-    }
-
-    #[cfg(windows)]
-    fn write_synced(&self, content: &ClipboardWrite) -> Result<()> {
-        platform::write_synced(content)
     }
 
     #[cfg(windows)]

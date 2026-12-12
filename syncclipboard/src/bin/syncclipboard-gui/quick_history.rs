@@ -58,7 +58,6 @@ pub(super) struct QuickHistory {
 impl QuickHistory {
     pub fn new(root: &Path) -> Result<Self> {
         let clipboard = create_clipboard();
-        let initial_sequence = clipboard.sequence();
         let window = Listener::new()?;
         let hotkey = Hotkey::register(VK_OEM_3)?;
         let mut store = Store::open(&db_path(root))?;
@@ -67,17 +66,17 @@ impl QuickHistory {
         let worker = thread::Builder::new()
             .name("local-clipboard".into())
             .spawn(move || {
-                let mut previous = initial_sequence;
+                let mut previous = None;
                 while changed.recv().is_ok() {
                     let sequence = clipboard.sequence();
-                    if sequence == 0 || sequence == previous {
+                    if sequence == 0 || previous == Some(sequence) {
                         continue;
                     }
                     let result = read_for_local_history().and_then(|snapshot| {
                         // 不把格式标记与另一时刻的载荷混在一起。
                         if clipboard.sequence() == sequence {
                             store.record(snapshot)?;
-                            previous = sequence;
+                            previous = Some(sequence);
                         }
                         Ok(())
                     });
@@ -86,14 +85,16 @@ impl QuickHistory {
                     }
                 }
             })?;
-        Ok(Self {
+        let history = Self {
             window,
             hotkey,
             wake: Some(wake),
             errors,
             worker: Some(worker),
             panel: None,
-        })
+        };
+        history.capture();
+        Ok(history)
     }
 
     pub fn handle(&mut self, message: &MSG, exe: &Path, root: &Path) -> Result<()> {

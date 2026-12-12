@@ -36,7 +36,7 @@ impl SyncEngine {
         for attempt in 0..2 {
             let content = content.clone();
             let clipboard = clipboard.clone();
-            match tokio::task::spawn_blocking(move || clipboard.write_synced(&content)).await {
+            match tokio::task::spawn_blocking(move || clipboard.write(&content)).await {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(error)) => last_error = Some(error),
                 Err(error) => last_error = Some(error.into()),
