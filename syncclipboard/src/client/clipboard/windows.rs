@@ -1,16 +1,18 @@
 use std::path::PathBuf;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{E_ACCESSDENIED, GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetOpenClipboardWindow,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{PCWSTR, w};
 
 use super::{ClipboardSnapshot, ClipboardWrite};
@@ -199,36 +201,32 @@ fn read_files() -> Result<Option<Vec<PathBuf>>> {
         if !available {
             return Ok(None);
         }
-        OpenClipboard(None).context("无法打开剪贴板")?;
-        let result = (|| -> Result<Vec<PathBuf>> {
-            let handle = GetClipboardData(CF_HDROP_FORMAT).context("无法读取剪贴板文件")?;
-            let hglobal = HGLOBAL(handle.0);
-            let pointer = GlobalLock(hglobal);
-            if pointer.is_null() {
-                bail!("无法锁定剪贴板文件内存");
+        let _open = ClipboardLock::open()?;
+        let handle = GetClipboardData(CF_HDROP_FORMAT).context("无法读取剪贴板文件")?;
+        let hglobal = HGLOBAL(handle.0);
+        let pointer = GlobalLock(hglobal);
+        if pointer.is_null() {
+            bail!("无法锁定剪贴板文件内存");
+        }
+        let hdrop = HDROP(handle.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        let mut files = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let length = DragQueryFileW(hdrop, index, None);
+            if length == 0 {
+                continue;
             }
-            let hdrop = HDROP(handle.0);
-            let count = DragQueryFileW(hdrop, u32::MAX, None);
-            let mut files = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let length = DragQueryFileW(hdrop, index, None);
-                if length == 0 {
-                    continue;
-                }
-                let mut buffer = vec![0u16; length as usize + 1];
-                let written = DragQueryFileW(hdrop, index, Some(&mut buffer));
-                if written == 0 {
-                    continue;
-                }
-                buffer.truncate(written as usize);
-                let path = String::from_utf16_lossy(&buffer);
-                files.push(PathBuf::from(path));
+            let mut buffer = vec![0u16; length as usize + 1];
+            let written = DragQueryFileW(hdrop, index, Some(&mut buffer));
+            if written == 0 {
+                continue;
             }
-            let _ = GlobalUnlock(hglobal);
-            Ok(files)
-        })();
-        let _ = CloseClipboard();
-        result.map(Some)
+            buffer.truncate(written as usize);
+            let path = String::from_utf16_lossy(&buffer);
+            files.push(PathBuf::from(path));
+        }
+        let _ = GlobalUnlock(hglobal);
+        Ok(Some(files))
     }
 }
 
@@ -342,8 +340,34 @@ struct ClipboardLock;
 
 impl ClipboardLock {
     fn open() -> Result<Self> {
-        unsafe { OpenClipboard(None) }.context("无法打开剪贴板")?;
-        Ok(Self)
+        // 只等待打开阶段的短暂争用，清空后不能重放写入。
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(Self),
+                Err(error) if error.code() == E_ACCESSDENIED => {
+                    if Instant::now() >= deadline {
+                        return Err(error).with_context(clipboard_busy_message);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error).context("无法打开剪贴板"),
+            }
+        }
+    }
+}
+
+fn clipboard_busy_message() -> String {
+    let mut pid = 0;
+    unsafe {
+        if let Ok(window) = GetOpenClipboardWindow() {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+    }
+    if pid == 0 {
+        "重试后仍无法打开剪贴板".into()
+    } else {
+        format!("重试后仍无法打开剪贴板（当前占用窗口进程 PID：{pid}）")
     }
 }
 
@@ -351,6 +375,25 @@ impl Drop for ClipboardLock {
     fn drop(&mut self) {
         let _ = unsafe { CloseClipboard() };
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "短暂独占系统剪贴板，需在交互式 Windows 桌面单独运行"]
+fn clipboard_recovers_after_brief_contention() -> Result<()> {
+    let (ready, wait) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || -> Result<()> {
+        // 两端都传空窗口时，Windows 可能允许同进程再次打开。
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        unsafe { OpenClipboard(Some(GetDesktopWindow())) }.with_context(clipboard_busy_message)?;
+        let _lock = ClipboardLock;
+        ready.send(())?;
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        Ok(())
+    });
+    let acquired = wait.recv().map(|_| ClipboardLock::open());
+    holder.join().unwrap()?;
+    acquired?.map(drop)
 }
 
 struct ClipboardMemory(Option<HGLOBAL>);

@@ -14,7 +14,14 @@ const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_IMAGE_PIXELS: usize = 16_777_216;
 
-pub(super) struct Store(Connection);
+pub(super) struct Store(Connection, std::cell::Cell<Option<Search>>);
+
+struct Search {
+    version: i64,
+    changes: u64,
+    query: String,
+    matches: Vec<Entry>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -49,6 +56,7 @@ impl TryFrom<i64> for Kind {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub id: i64,
     pub kind: Kind,
@@ -82,7 +90,7 @@ impl Store {
              );",
         )?;
         upgrade_folder_kinds(&db)?;
-        Ok(Self(db))
+        Ok(Self(db, Default::default()))
     }
 
     pub fn record(&mut self, snapshot: ClipboardSnapshot) -> Result<()> {
@@ -177,7 +185,7 @@ impl Store {
     pub fn open_preview(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(1))?;
-        Ok(Self(db))
+        Ok(Self(db, Default::default()))
     }
 
     pub fn payload(&self, id: i64) -> Result<Blob<'_>> {
@@ -252,58 +260,77 @@ impl Store {
 
     pub fn entries(&self, query: &str) -> Result<Vec<Entry>> {
         let query = query.trim().to_lowercase();
-        // 先只读取摘要与类型；正文载荷只在摘要未命中时按需读取，
-        // 避免每次输入都把所有文本/文件路径载荷复制到内存。
-        let mut entries: Vec<Option<Entry>> = Vec::new();
-        let mut pending: Vec<(usize, i64, Kind, String, bool)> = Vec::new();
+        // 摘要和正文必须来自同一快照，避免采集线程淘汰正在匹配的行。
+        let tx = self.0.unchecked_transaction()?;
+        let version = self.version()?;
+        let changes = tx.total_changes();
+        // data_version 只反映其他连接的提交；本连接也可能写入或置顶。
+        let previous = self.1.take().filter(|last| {
+            last.version == version && last.changes == changes && query.contains(&last.query)
+        });
+        let candidates = match previous {
+            Some(last) => last.matches,
+            None => self.summaries()?,
+        };
+        if query.is_empty() {
+            tx.commit()?;
+            return Ok(candidates);
+        }
+        let mut matches = Vec::with_capacity(candidates.len());
         {
-            let mut statement = self.0.prepare_cached(
-                "SELECT clips.id, kind, summary,
-                        CASE WHEN kind = 3 THEN CAST(payload AS TEXT) END
-                 FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
-                 ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let kind = Kind::try_from(row.get::<_, i64>(1)?)?;
-                let summary: String = row.get(2)?;
-                let files: Option<String> = row.get(3)?;
-                let image_file = files
-                    .as_deref()
-                    .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
-                    .is_some_and(|paths| paths.len() == 1 && is_image_extension(&paths[0]));
-                let slot = entries.len();
-                if query.is_empty() || summary_matches(&query, &summary, kind) {
-                    entries.push(Some(Entry {
-                        id,
-                        kind,
-                        summary,
-                        image_file,
-                    }));
-                } else if !matches!(kind, Kind::Image) {
-                    entries.push(None);
-                    pending.push((slot, id, kind, summary, image_file));
+            let mut body =
+                tx.prepare_cached("SELECT CAST(payload AS TEXT) FROM clips WHERE id = ?1")?;
+            for entry in candidates {
+                if !summary_matches(&query, &entry.summary, entry.kind) {
+                    if entry.kind == Kind::Image {
+                        continue;
+                    }
+                    let mut rows = body.query([entry.id])?;
+                    let row = rows.next()?.context("找不到剪贴板条目")?;
+                    let text = row.get_ref(0)?.as_str()?;
+                    if !matches_body(&query, entry.kind, text)? {
+                        continue;
+                    }
                 }
+                matches.push(entry);
             }
         }
-        if !pending.is_empty() {
-            let mut statement = self
-                .0
-                .prepare_cached("SELECT CAST(payload AS TEXT) FROM clips WHERE id = ?1")?;
-            for (slot, id, kind, summary, image_file) in pending {
-                let body: String = statement.query_row([id], |row| row.get(0))?;
-                if matches_body(&query, kind, &body)? {
-                    entries[slot] = Some(Entry {
-                        id,
-                        kind,
-                        summary,
-                        image_file,
-                    });
-                }
-            }
+        tx.commit()?;
+        self.1.set(Some(Search {
+            version,
+            changes,
+            query,
+            matches: matches.clone(),
+        }));
+        Ok(matches)
+    }
+
+    fn summaries(&self) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        let mut statement = self.0.prepare_cached(
+            "SELECT clips.id, kind, summary,
+                    CASE WHEN kind = 3 THEN CAST(payload AS TEXT) END
+             FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
+             ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let kind = Kind::try_from(row.get::<_, i64>(1)?)?;
+            let summary: String = row.get(2)?;
+            let files: Option<String> = row.get(3)?;
+            let image_file = files
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+                .is_some_and(|paths| paths.len() == 1 && is_image_extension(&paths[0]));
+            entries.push(Entry {
+                id,
+                kind,
+                summary,
+                image_file,
+            });
         }
-        Ok(entries.into_iter().flatten().collect())
+        Ok(entries)
     }
 
     pub fn content(&self, id: i64) -> Result<ClipboardWrite> {
@@ -413,6 +440,28 @@ fn contains_case_insensitive(haystack: &str, folded: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refined_search_tracks_writes_promotions_and_backspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.db");
+        let mut reader = Store::open(&path)?;
+        let mut writer = Store::open(&path)?;
+        reader.record(ClipboardSnapshot::Text("alpha".into()))?;
+        reader.record(ClipboardSnapshot::Text("alpine".into()))?;
+        let first = reader.entries("AL")?[1].id;
+        reader.promote(first)?;
+        assert_eq!(reader.entries("alp")?[0].id, first);
+        assert_eq!(reader.entries("alph")?.len(), 1);
+        assert!(reader.entries("alphabet")?.is_empty());
+
+        writer.record(ClipboardSnapshot::Text("alphabetical".into()))?;
+        assert_eq!(reader.entries("alphabetic")?.len(), 1);
+        assert_eq!(reader.entries("al")?.len(), 3);
+        reader.record(ClipboardSnapshot::Text("alps".into()))?;
+        assert_eq!(reader.entries("alp")?.len(), 4);
+        Ok(())
+    }
 
     #[test]
     fn persists_payloads_searches_full_content_and_promotes_copies() -> Result<()> {
