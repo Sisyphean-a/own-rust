@@ -10,9 +10,17 @@ use syncclipboard::client::clipboard::{ClipboardSnapshot, ClipboardWrite};
 use syncclipboard::core::hash::is_image_extension;
 
 const MAX_ENTRIES: usize = 100;
-const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const MAX_IMAGE_PIXELS: usize = 16_777_216;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_IMAGE_PIXELS: usize = 50_331_648;
+
+fn check_pixels(width: usize, height: usize) -> Result<()> {
+    if width.saturating_mul(height) > MAX_IMAGE_PIXELS {
+        bail!("图片 {width} × {height} 超过 {MAX_IMAGE_PIXELS} 像素上限，未收录");
+    }
+    Ok(())
+}
 
 pub(super) struct Store(Connection, std::cell::Cell<Option<Search>>);
 
@@ -66,7 +74,7 @@ pub(super) struct Entry {
 }
 
 pub(super) enum PreviewInput<'a> {
-    Png(Blob<'a>),
+    Image(Blob<'a>),
     File(PathBuf),
 }
 
@@ -96,9 +104,7 @@ impl Store {
     pub fn record(&mut self, snapshot: ClipboardSnapshot) -> Result<()> {
         let (kind, summary, payload) = match snapshot {
             ClipboardSnapshot::Empty => return Ok(()),
-            ClipboardSnapshot::Text(text) if text.is_empty() || text.len() > MAX_ENTRY_BYTES => {
-                return Ok(());
-            }
+            ClipboardSnapshot::Text(text) if text.is_empty() => return Ok(()),
             ClipboardSnapshot::Text(text) => (
                 Kind::Text,
                 text.split_whitespace()
@@ -114,9 +120,7 @@ impl Store {
                 width,
                 height,
             } => {
-                if width.saturating_mul(height) > MAX_IMAGE_PIXELS {
-                    return Ok(());
-                }
+                check_pixels(width, height)?;
                 let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
                 let image = RgbaImage::from_raw(width, height, rgba)
                     .ok_or_else(|| anyhow!("剪贴板图片尺寸与数据不匹配"))?;
@@ -149,8 +153,30 @@ impl Store {
                 (kind, summary, serde_json::to_vec(&files)?)
             }
         };
-        if payload.len() > MAX_ENTRY_BYTES {
-            return Ok(());
+        self.insert(kind, summary, payload)
+    }
+
+    pub fn record_image(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()?
+            .into_dimensions()?;
+        check_pixels(width as usize, height as usize)?;
+        self.insert(Kind::Image, format!("{width} × {height}"), bytes)
+    }
+
+    fn insert(&mut self, kind: Kind, summary: String, payload: Vec<u8>) -> Result<()> {
+        let limit = if kind == Kind::Image {
+            MAX_IMAGE_BYTES
+        } else {
+            MAX_ENTRY_BYTES
+        };
+        if payload.len() > limit {
+            bail!(
+                "{}大小 {} 字节，超过单条 {} MiB 上限，未收录",
+                kind.label(),
+                payload.len(),
+                limit / 1024 / 1024
+            );
         }
         let mut digest = Sha256::new();
         digest.update([kind as u8]);
@@ -200,7 +226,7 @@ impl Store {
                 row.get(0)
             })?;
         match Kind::try_from(kind)? {
-            Kind::Image => Ok(PreviewInput::Png(self.payload(id)?)),
+            Kind::Image => Ok(PreviewInput::Image(self.payload(id)?)),
             Kind::Files => {
                 let payload = self.payload(id)?;
                 let paths: Vec<PathBuf> = serde_json::from_reader(payload)?;
@@ -537,6 +563,38 @@ mod tests {
     }
 
     #[test]
+    fn large_image_is_kept_and_oversized_input_is_reported() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(&dir.path().join("images.db"))?;
+        let mut state = 123u32;
+        let rgba = (0..(2048 * 2050 * 4))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        store.record(ClipboardSnapshot::Image {
+            rgba,
+            width: 2048,
+            height: 2050,
+        })?;
+        let entries = store.entries("")?;
+        assert_eq!(entries.len(), 1);
+        assert!(store.payload(entries[0].id)?.len() > 16 * 1024 * 1024);
+        let error = store
+            .record(ClipboardSnapshot::Image {
+                rgba: Vec::new(),
+                width: usize::MAX,
+                height: 2,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("像素"));
+        Ok(())
+    }
+
+    #[test]
     fn retention_keeps_recently_pasted_entries_without_exceeding_the_cap() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(&dir.path().join("local.db"))?;
@@ -575,7 +633,7 @@ mod tests {
         }
         match store.preview_input(entry.id)? {
             PreviewInput::File(path) => assert_eq!(path, image),
-            PreviewInput::Png(_) => bail!("图片文件不应当作内嵌 PNG"),
+            PreviewInput::Image(_) => bail!("图片文件不应当作内嵌图片"),
         }
         Ok(())
     }

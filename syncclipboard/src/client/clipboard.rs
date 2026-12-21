@@ -11,7 +11,7 @@ mod platform;
 #[cfg(not(windows))]
 use arboard_clipboard::platform_read;
 #[cfg(all(windows, feature = "gui"))]
-pub use platform::{read_for_local_history, write_local_history_replay};
+pub use platform::{HistoryCapture, read_for_local_history, write_local_history_replay};
 
 use std::path::PathBuf;
 

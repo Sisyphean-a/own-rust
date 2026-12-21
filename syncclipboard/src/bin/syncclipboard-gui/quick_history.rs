@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use syncclipboard::client::clipboard::{create_clipboard, read_for_local_history};
+use syncclipboard::client::clipboard::{HistoryCapture, create_clipboard, read_for_local_history};
 use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -72,10 +72,15 @@ impl QuickHistory {
                     if sequence == 0 || previous == Some(sequence) {
                         continue;
                     }
-                    let result = read_for_local_history().and_then(|snapshot| {
+                    let result = read_for_local_history(sequence).and_then(|snapshot| {
                         // 不把格式标记与另一时刻的载荷混在一起。
                         if clipboard.sequence() == sequence {
-                            store.record(snapshot)?;
+                            match snapshot {
+                                HistoryCapture::Snapshot(snapshot) => store.record(snapshot)?,
+                                HistoryCapture::OriginalImage(bytes) => {
+                                    store.record_image(bytes)?
+                                }
+                            }
                             previous = Some(sequence);
                         }
                         Ok(())

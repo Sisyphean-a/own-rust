@@ -62,15 +62,45 @@ pub fn write_local_history_replay(content: &ClipboardWrite) -> Result<()> {
 }
 
 #[cfg(feature = "gui")]
-pub fn read_for_local_history() -> Result<ClipboardSnapshot> {
+pub enum HistoryCapture {
+    Snapshot(ClipboardSnapshot),
+    OriginalImage(Vec<u8>),
+}
+
+// 交给本进程的采集线程，不额外向系统剪贴板暴露照片元数据。
+#[cfg(feature = "gui")]
+struct OriginalImage {
+    sequence: u64,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "gui")]
+static ORIGINAL: std::sync::OnceLock<std::sync::Mutex<Option<OriginalImage>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "gui")]
+pub fn read_for_local_history(expected_sequence: u64) -> Result<HistoryCapture> {
+    let slot = ORIGINAL.get_or_init(Default::default);
     if is_local_history_replay()?
         || has_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?
         || windows_history_excluded()?
         || read_move_effect()?
     {
-        return Ok(ClipboardSnapshot::Empty);
+        return Ok(HistoryCapture::Snapshot(ClipboardSnapshot::Empty));
     }
-    read()
+    {
+        let mut pending = slot.lock().expect("本地图片交接锁");
+        // 采集旧通知时不能消费新一轮写入的原图。
+        if sequence() != expected_sequence {
+            return Ok(HistoryCapture::Snapshot(ClipboardSnapshot::Empty));
+        }
+        if let Some(image) = pending.take()
+            && image.sequence == expected_sequence
+        {
+            return Ok(HistoryCapture::OriginalImage(image.bytes));
+        }
+    }
+    read().map(HistoryCapture::Snapshot)
 }
 
 fn registered_format(name: PCWSTR) -> Result<u32> {
@@ -142,7 +172,28 @@ fn write_formats(content: &ClipboardWrite, replay: bool) -> Result<()> {
         }
         _ => return Ok(()),
     }
-    replace_clipboard(&formats)
+    let _open = replace_clipboard(&formats)?;
+    drop(formats);
+    // 在 CloseClipboard 通知监听器前绑定序号；只保留最近一次成功写入。
+    #[cfg(feature = "gui")]
+    if let Some(slot) = ORIGINAL.get() {
+        *slot.lock().expect("本地图片交接锁") = match content {
+            ClipboardWrite::ImagePng(bytes)
+                if !replay
+                    && matches!(
+                        image::guess_format(bytes),
+                        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+                    ) =>
+            {
+                Some(OriginalImage {
+                    sequence: sequence(),
+                    bytes: bytes.clone(),
+                })
+            }
+            _ => None,
+        };
+    }
+    Ok(())
 }
 
 fn append_image_formats(formats: &mut Vec<(u32, Vec<u8>)>, bytes: &[u8]) -> Result<()> {
@@ -422,19 +473,19 @@ impl Drop for ClipboardMemory {
     }
 }
 
-fn replace_clipboard(formats: &[(u32, Vec<u8>)]) -> Result<()> {
+fn replace_clipboard(formats: &[(u32, Vec<u8>)]) -> Result<ClipboardLock> {
     let allocations = formats
         .iter()
         .map(|(_, bytes)| ClipboardMemory::new(bytes))
         .collect::<Result<Vec<_>>>()?;
-    let _open = ClipboardLock::open()?;
+    let open = ClipboardLock::open()?;
     unsafe { EmptyClipboard() }.context("无法清空剪贴板")?;
     for ((format, _), mut memory) in formats.iter().zip(allocations) {
         unsafe { SetClipboardData(*format, memory.0.map(|h| HANDLE(h.0))) }
             .context("写入剪贴板格式失败")?;
         memory.0 = None;
     }
-    Ok(())
+    Ok(open)
 }
 
 #[cfg(test)]

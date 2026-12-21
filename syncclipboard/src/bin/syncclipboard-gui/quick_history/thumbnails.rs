@@ -147,8 +147,8 @@ impl Worker {
                     };
                     let image = match &store {
                         Ok(store) => store.preview_input(id).and_then(|input| match input {
-                            PreviewInput::Png(blob) => {
-                                thumbnail(BufReader::with_capacity(16 * 1024, blob), limit)
+                            PreviewInput::Image(blob) => {
+                                stored_thumbnail(BufReader::with_capacity(16 * 1024, blob), limit)
                             }
                             PreviewInput::File(path) => file_thumbnail(&path, limit),
                         }),
@@ -161,6 +161,23 @@ impl Worker {
             })?;
         Ok(Self { requests, results })
     }
+}
+
+fn stored_thumbnail(mut input: impl BufRead + Seek, limit: [usize; 2]) -> Result<Thumbnail> {
+    let header = input.fill_buf()?;
+    // 旧记录和非交错 PNG 保留逐行采样；原始 JPEG、交错 PNG 使用对应解码器。
+    if image::guess_format(header)? == image::ImageFormat::Png && header.get(28) == Some(&0) {
+        return thumbnail(input, limit);
+    }
+    let decoder = image::ImageReader::new(input)
+        .with_guessed_format()?
+        .into_decoder()?;
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    ensure!(
+        u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS as u64,
+        "图片尺寸过大"
+    );
+    dynamic_thumbnail(image::DynamicImage::from_decoder(decoder)?, limit)
 }
 
 fn file_thumbnail(path: &Path, limit: [usize; 2]) -> Result<Thumbnail> {
@@ -260,6 +277,25 @@ fn thumbnail(input: impl BufRead + Seek, [max_width, max_height]: [usize; 2]) ->
         height: out_height as i32,
         pixels,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn jpeg_history_preserves_original_and_previews_without_png_conversion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(&dir.path().join("jpeg.db"))?;
+    let mut data = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut data)
+        .encode_image(&image::RgbImage::new(360, 480))?;
+    store.record_image(data.clone())?;
+    let id = store.entries("")?[0].id;
+    assert_eq!(
+        store.content(id)?,
+        syncclipboard::client::clipboard::ClipboardWrite::ImagePng(data)
+    );
+    let preview = stored_thumbnail(BufReader::new(store.payload(id)?), [90, 120])?;
+    assert_eq!((preview.width, preview.height), (90, 120));
+    Ok(())
 }
 
 #[cfg(test)]
