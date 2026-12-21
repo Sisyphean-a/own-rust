@@ -15,7 +15,8 @@ pub use platform::{read_for_local_history, write_local_history_replay};
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use crate::core::profile::Profile;
+use anyhow::{Result, anyhow, bail};
 
 use crate::core::owner_filter::WindowInfo;
 
@@ -49,6 +50,30 @@ pub enum ClipboardWrite {
         image: Vec<u8>,
     },
     Empty,
+}
+
+impl ClipboardWrite {
+    /// 同步拉取和手动复制历史共用原始内容，不能用文件名或文本摘要代替。
+    pub async fn from_profile(profile: &mut Profile) -> Result<Self> {
+        let local = profile.localize().await?;
+        Ok(match profile {
+            Profile::Text(_) => ClipboardWrite::Text(local.text),
+            Profile::Image(_) => {
+                let path = local
+                    .file_paths
+                    .first()
+                    .ok_or_else(|| anyhow!("图片 profile 缺少本地文件"))?;
+                let bytes = tokio::fs::read(path).await?;
+                ClipboardWrite::ImagePng(bytes)
+            }
+            Profile::File(_) | Profile::Group(_) => {
+                if local.file_paths.iter().any(|path| !path.exists()) {
+                    bail!("写入剪贴板的文件不存在");
+                }
+                ClipboardWrite::Files(local.file_paths)
+            }
+        })
+    }
 }
 
 pub trait Clipboard: Send + Sync {

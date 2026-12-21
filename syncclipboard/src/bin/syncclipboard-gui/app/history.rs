@@ -1,3 +1,5 @@
+mod content;
+
 use eframe::egui;
 use syncclipboard::client::config::AppPaths;
 use syncclipboard::client::desktop::profile_label;
@@ -8,12 +10,16 @@ use syncclipboard::core::model::{
 };
 
 use super::super::theme::{
-    DANGER, MUTED, PANEL, confirmation, form_text, primary, quiet_button, table_cell, table_header,
+    DANGER, MUTED, PANEL, confirmation, form_text, primary, quiet_button, table_header,
 };
 use super::desktop::DesktopSession;
 
 pub(super) struct HistoryPage {
     history: Option<ClientHistoryStore>,
+    content: content::Content,
+    editing: bool,
+    edit_starred: bool,
+    edit_pinned: bool,
     records: Vec<LocalRecord>,
     filter_page: i32,
     filter_search: String,
@@ -33,6 +39,10 @@ impl HistoryPage {
     pub(super) fn new() -> Self {
         Self {
             history: None,
+            content: content::Content::default(),
+            editing: false,
+            edit_starred: false,
+            edit_pinned: false,
             records: Vec::new(),
             filter_page: 1,
             filter_search: String::new(),
@@ -115,6 +125,7 @@ impl HistoryPage {
             } else {
                 None
             },
+            search_titles: true,
             sort_by_last_accessed: true,
             ..Default::default()
         };
@@ -123,6 +134,7 @@ impl HistoryPage {
                 if !self.filter_show_deleted {
                     records.retain(|record| !record.is_deleted);
                 }
+                self.content.refresh(&records);
                 self.records = records;
                 self.history_error = None;
             }
@@ -182,6 +194,7 @@ impl HistoryPage {
         paths: &AppPaths,
         desktop: &mut DesktopSession,
     ) {
+        self.content.poll();
         if self.needs_history_refresh {
             self.refresh_history(paths, desktop);
         }
@@ -190,10 +203,18 @@ impl HistoryPage {
             ui.horizontal_wrapped(|ui| {
                 let search = ui.label("搜索");
                 let mut changed = ui
-                    .add(egui::TextEdit::singleline(&mut self.filter_search).desired_width(160.0))
+                    .add(
+                        egui::TextEdit::singleline(&mut self.filter_search)
+                            .hint_text("内容、文件名或备注")
+                            .desired_width(190.0),
+                    )
                     .labelled_by(search.id)
                     .changed();
-                ui.menu_button("内容类型", |ui| {
+                let filtered = self.filter_types.0 != ProfileTypeFilter::ALL.0
+                    || self.filter_untagged
+                    || self.filter_show_deleted;
+                ui.menu_button(if filtered { "筛选中" } else { "筛选" }, |ui| {
+                    ui.label("内容类型");
                     if ui.button("选择全部").clicked() {
                         self.filter_types = ProfileTypeFilter::ALL;
                         changed = true;
@@ -210,33 +231,35 @@ impl HistoryPage {
                             changed = true;
                         }
                     }
-                })
-                .response
-                .on_hover_text(
-                    self.filter_types
-                        .included_types()
-                        .into_iter()
-                        .map(profile_label)
-                        .collect::<Vec<_>>()
-                        .join("、"),
-                );
-                changed |= ui.checkbox(&mut self.filter_starred, "仅星标").changed();
-                changed |= ui.checkbox(&mut self.filter_untagged, "仅无标签").changed();
-                changed |= ui
-                    .checkbox(&mut self.filter_show_deleted, "显示已删除")
-                    .changed();
+                    ui.separator();
+                    changed |= ui.checkbox(&mut self.filter_untagged, "仅无标签").changed();
+                    changed |= ui
+                        .checkbox(&mut self.filter_show_deleted, "显示已删除")
+                        .changed();
+                });
+                changed |= ui.checkbox(&mut self.filter_starred, "只看收藏").changed();
+                if (filtered || self.filter_starred || !self.filter_search.is_empty())
+                    && ui.add(quiet_button("重置")).clicked()
+                {
+                    self.filter_types = ProfileTypeFilter::ALL;
+                    self.filter_untagged = false;
+                    self.filter_show_deleted = false;
+                    self.filter_starred = false;
+                    self.filter_search.clear();
+                    changed = true;
+                }
                 if changed {
                     self.filter_page = 1;
                     self.needs_history_refresh = true;
                 }
-                if ui.add(quiet_button("刷新列表")).clicked() {
+                if ui.add(quiet_button("刷新")).clicked() {
                     self.needs_history_refresh = true;
                 }
             });
         });
         ui.add_space(8.0);
         if let Some(error) = &self.history_error {
-            ui.colored_label(DANGER, error);
+            ui.add(egui::Label::new(egui::RichText::new(error).color(DANGER)).selectable(true));
         }
         egui::Panel::bottom("history_pages")
             .frame(
@@ -264,15 +287,18 @@ impl HistoryPage {
                     });
                 });
             });
-        table_header().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (width, label) in history_widths(ui).into_iter().zip(["类型", "内容", "状态"])
-                {
-                    table_cell(ui, width, egui::RichText::new(label).color(MUTED).strong());
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.strong("同步历史");
+            ui.colored_label(MUTED, "按最近使用排序");
+            if desktop
+                .state
+                .active_server
+                .as_ref()
+                .is_some_and(|server| server.auto_upload)
+            {
+                ui.colored_label(MUTED, "· 复制的内容可能自动上传");
+            }
         });
-
         let mut selection = None;
         egui::ScrollArea::vertical()
             .id_salt("history_list")
@@ -284,195 +310,246 @@ impl HistoryPage {
                     ui.colored_label(MUTED, "可调整筛选条件，或复制内容后刷新。");
                 }
                 for record in &self.records {
-                    ui.push_id((&record.hash, record.profile_type), |ui| {
-                        let text = record
-                            .title
-                            .as_deref()
-                            .filter(|title| !title.is_empty())
-                            .unwrap_or(&record.text);
-                        let title = if text.is_empty() {
-                            profile_label(record.profile_type).into()
-                        } else {
-                            text.replace(['\r', '\n'], " ")
-                        };
-                        let content = if let Some(tags) = &record.tags
-                            && !tags.is_empty()
-                        {
-                            format!("{title} · {}", tags.join("、"))
-                        } else {
-                            title
-                        };
-                        let mut states = Vec::new();
-                        if record.starred {
-                            states.push("星标");
-                        }
-                        if record.pinned {
-                            states.push("置顶");
-                        }
-                        if record.is_deleted {
-                            states.push("已删除");
-                        }
-                        let status = states.join(" · ");
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(12, 0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let [kind, body, flags] = history_widths(ui);
-                                    table_cell(
-                                        ui,
-                                        kind,
-                                        egui::RichText::new(profile_label(record.profile_type))
-                                            .color(MUTED),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            [body, 32.0],
-                                            quiet_button(&content)
-                                                .truncate()
-                                                .right_text(egui::Atom::grow()),
-                                        )
-                                        .on_hover_text(
-                                            content.chars().take(320).collect::<String>(),
-                                        )
-                                        .clicked()
-                                    {
-                                        selection = Some((
-                                            record.profile_type,
-                                            record.hash.clone(),
-                                            record.title.clone(),
-                                            record.tags.clone(),
-                                        ));
-                                    }
-                                    table_cell(ui, flags, egui::RichText::new(status).color(MUTED));
-                                });
-                            });
+                    let open = ui.push_id((&record.hash, record.profile_type), |ui| {
+                        history_row(ui, record, &mut self.content, paths)
                     });
-                    ui.separator();
+                    if open.inner {
+                        selection = Some(record);
+                    }
                 }
             });
-        if let Some((profile_type, hash, title, tags)) = selection {
-            self.selected = Some((profile_type, hash));
-            self.edit_title = title.unwrap_or_default();
-            self.edit_tags = tags.map(|tags| tags.join("，")).unwrap_or_default();
+        if let Some(record) = selection {
+            self.selected = Some((record.profile_type, record.hash.clone()));
+            self.editing = false;
             self.history_error = None;
         }
     }
 
-    pub(super) fn show_detail(&mut self, ctx: &egui::Context, desktop: &mut DesktopSession) {
+    pub(super) fn show_detail(
+        &mut self,
+        ctx: &egui::Context,
+        desktop: &mut DesktopSession,
+        paths: &AppPaths,
+    ) {
         let Some(record) = self.selected_record() else {
+            self.selected = None;
             return;
         };
         let mut close = false;
+        let mut update = None;
         let modal = egui::Modal::new(egui::Id::unique("history_detail")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.heading("编辑历史记录");
-            ui.colored_label(
-                MUTED,
-                format!(
-                    "{} · 版本 {}",
-                    profile_label(record.profile_type),
-                    record.version
-                ),
-            );
-            if !record.text.is_empty() {
-                table_header().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(record.text.as_str())
-                            .truncate()
-                            .selectable(false),
-                    )
-                    .on_hover_text(record.text.chars().take(320).collect::<String>());
+            ui.set_width(480.0);
+            ui.horizontal(|ui| {
+                ui.heading(if self.editing {
+                    "整理记录"
+                } else {
+                    profile_label(record.profile_type)
                 });
-            }
-            ui.add_space(8.0);
-            form_text(ui, "标题", &mut self.edit_title, false);
-            form_text(ui, "标签（用逗号分隔）", &mut self.edit_tags, false);
-            ui.add_space(8.0);
-            if let Some(error) = &self.history_error {
-                ui.colored_label(DANGER, error);
-            }
-            ui.horizontal_wrapped(|ui| {
-                let mut update = None;
-                if ui.add(primary("保存更改")).clicked() {
-                    let tags = self
-                        .edit_tags
-                        .split([',', '，'])
-                        .map(str::trim)
-                        .filter(|tag| !tag.is_empty())
-                        .map(ToString::to_string)
-                        .collect();
-                    update = Some(HistoryRecordUpdateDto {
-                        title: Some(self.edit_title.clone()),
-                        tags: Some(tags),
-                        ..Default::default()
-                    });
-                }
-                if ui
-                    .button(if record.starred {
-                        "取消星标"
-                    } else {
-                        "添加星标"
-                    })
-                    .clicked()
-                {
-                    update = Some(HistoryRecordUpdateDto {
-                        starred: Some(!record.starred),
-                        ..Default::default()
-                    });
-                }
-                if ui
-                    .button(if record.pinned {
-                        "取消置顶"
-                    } else {
-                        "置顶记录"
-                    })
-                    .clicked()
-                {
-                    update = Some(HistoryRecordUpdateDto {
-                        pinned: Some(!record.pinned),
-                        ..Default::default()
-                    });
-                }
-                if let Some(update) = update {
-                    self.apply_history_update(desktop, record.profile_type, &record.hash, update);
-                    close = self.history_error.is_none();
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if record.is_deleted {
-                    if ui.button("恢复记录").clicked() {
-                        self.apply_history_update(
-                            desktop,
-                            record.profile_type,
-                            &record.hash,
-                            HistoryRecordUpdateDto {
-                                is_delete: Some(false),
-                                ..Default::default()
-                            },
-                        );
-                        close = self.history_error.is_none();
+                ui.colored_label(MUTED, activity_time(&record));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(quiet_button("关闭")).clicked() {
+                        close = true;
                     }
-                } else if ui
-                    .button(egui::RichText::new("删除记录").color(DANGER))
-                    .clicked()
-                {
-                    self.confirm_delete = Some((record.profile_type, record.hash.clone()));
-                    close = true;
-                }
-                if ui.button("关闭详情").clicked() {
-                    close = true;
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt(("detail", record.id, self.editing))
+                .max_height(ctx.content_rect().height() - 140.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if self.editing {
+                        form_text(
+                            ui,
+                            "备注名（方便搜索，不修改原内容）",
+                            &mut self.edit_title,
+                            false,
+                        );
+                        form_text(ui, "标签（可选，用逗号分隔）", &mut self.edit_tags, false);
+                        ui.checkbox(&mut self.edit_starred, "收藏，方便在「只看收藏」里找到");
+                        ui.checkbox(&mut self.edit_pinned, "标为置顶（本页仍按最近使用排序）");
+                    } else {
+                        if record.profile_type == ProfileType::Image && !record.is_deleted {
+                            self.content.image(ui, &record, &paths.history_dir, true);
+                        }
+                        if !record.text.is_empty() {
+                            ui.add(egui::Label::new(&record.text).wrap().selectable(true));
+                        }
+                        if record.profile_type == ProfileType::Text
+                            && record.size > record.text.encode_utf16().count() as i64
+                        {
+                            ui.colored_label(MUTED, "这里只显示开头部分。");
+                        }
+                        if let Some(title) =
+                            record.title.as_deref().filter(|title| !title.is_empty())
+                        {
+                            ui.colored_label(MUTED, format!("备注：{title}"));
+                        }
+                        if let Some(tags) = &record.tags
+                            && !tags.is_empty()
+                        {
+                            ui.colored_label(MUTED, format!("标签：{}", tags.join("、")));
+                        }
+                    }
+                    if let Some(error) = &self.history_error {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(error).color(DANGER))
+                                .selectable(true),
+                        );
+                    }
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if self.editing {
+                    if ui.add(primary("保存")).clicked() {
+                        let tags: Vec<String> = self
+                            .edit_tags
+                            .split([',', '，'])
+                            .map(str::trim)
+                            .filter(|tag| !tag.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                        update = Some(HistoryRecordUpdateDto {
+                            title: (record.title.as_deref().unwrap_or_default() != self.edit_title)
+                                .then(|| self.edit_title.clone()),
+                            tags: (record.tags.as_deref().unwrap_or_default() != tags.as_slice())
+                                .then_some(tags),
+                            starred: (self.edit_starred != record.starred)
+                                .then_some(self.edit_starred),
+                            pinned: (self.edit_pinned != record.pinned).then_some(self.edit_pinned),
+                            ..Default::default()
+                        });
+                    }
+                    if ui.add(quiet_button("取消")).clicked() {
+                        self.editing = false;
+                    }
+                } else if record.is_deleted {
+                    if ui.add(primary("恢复记录")).clicked() {
+                        update = Some(HistoryRecordUpdateDto {
+                            is_delete: Some(false),
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    self.content
+                        .copy_button(ui, &record, &paths.history_dir, true);
+                    if ui
+                        .button("整理")
+                        .on_hover_text("添加备注、标签、收藏或置顶标记")
+                        .clicked()
+                    {
+                        self.edit_title = record.title.clone().unwrap_or_default();
+                        self.edit_tags = record
+                            .tags
+                            .as_ref()
+                            .map(|tags| tags.join("，"))
+                            .unwrap_or_default();
+                        self.edit_starred = record.starred;
+                        self.edit_pinned = record.pinned;
+                        self.editing = true;
+                    }
+                    if ui.add(quiet_button("删除")).clicked() {
+                        self.confirm_delete = Some((record.profile_type, record.hash.clone()));
+                        close = true;
+                    }
                 }
             });
         });
+        if let Some(update) = update {
+            self.history_error = None;
+            self.apply_history_update(desktop, record.profile_type, &record.hash, update);
+            close = self.history_error.is_none();
+        }
         if close || modal.should_close() {
             self.selected = None;
         }
     }
 }
 
-fn history_widths(ui: &egui::Ui) -> [f32; 3] {
-    let (kind, status) = (64.0, 144.0);
-    let content = ui.available_width() - kind - status - 2.0 * ui.spacing().item_spacing.x;
-    [kind, content.max(28.0), status]
+fn history_row(
+    ui: &mut egui::Ui,
+    record: &LocalRecord,
+    content: &mut content::Content,
+    paths: &AppPaths,
+) -> bool {
+    let mut open = false;
+    egui::Frame::new()
+        .fill(PANEL)
+        .corner_radius(8)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_height(44.0);
+                if record.profile_type == ProfileType::Image && !record.is_deleted {
+                    let thumb = ui.scope(|ui| content.image(ui, record, &paths.history_dir, false));
+                    open = thumb.response.interact(egui::Sense::click()).clicked();
+                } else {
+                    let kind = egui::RichText::new(profile_label(record.profile_type)).color(MUTED);
+                    ui.add_sized([64.0, 44.0], egui::Label::new(kind));
+                }
+                let width = ui.available_width() - 168.0;
+                let summary = ui.allocate_ui_with_layout(
+                    egui::vec2(width, 44.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| record_summary(ui, record),
+                );
+                open |= summary
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_text("查看详情")
+                    .clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let action = if record.is_deleted {
+                        "查看并恢复"
+                    } else {
+                        "详情"
+                    };
+                    open |= ui.add(quiet_button(action)).clicked();
+                    if record.is_deleted {
+                        ui.colored_label(DANGER, "已删除");
+                    } else {
+                        content.copy_button(ui, record, &paths.history_dir, false);
+                    }
+                });
+            });
+        });
+    open
+}
+
+fn record_summary(ui: &mut egui::Ui, record: &LocalRecord) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let title = record.title.as_deref().filter(|title| !title.is_empty());
+    let name = title.unwrap_or(&record.text).replace(['\n', '\r'], " ");
+    let name = if name.trim().is_empty() {
+        profile_label(record.profile_type)
+    } else {
+        &name
+    };
+    ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
+    let mut meta = vec![activity_time(record)];
+    if record.starred {
+        meta.push("已收藏".into());
+    }
+    if record.pinned {
+        meta.push("已置顶".into());
+    }
+    if let Some(tags) = &record.tags
+        && !tags.is_empty()
+    {
+        meta.push(tags.join("、"));
+    }
+    if title.is_some() {
+        meta.push(record.text.replace(['\n', '\r'], " "));
+    }
+    ui.add(egui::Label::new(egui::RichText::new(meta.join("  ·  ")).color(MUTED)).truncate());
+}
+
+fn activity_time(record: &LocalRecord) -> String {
+    record
+        .last_accessed
+        .utc()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }

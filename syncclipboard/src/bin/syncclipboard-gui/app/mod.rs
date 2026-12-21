@@ -28,6 +28,7 @@ pub(super) struct GuiApp {
     desktop: DesktopSession,
     history: HistoryPage,
     tab: Tab,
+    log_search: String,
     confirm_clear_logs: bool,
 }
 
@@ -45,6 +46,7 @@ impl GuiApp {
             desktop,
             history: HistoryPage::new(),
             tab: Tab::Overview,
+            log_search: String::new(),
             confirm_clear_logs: false,
         })
     }
@@ -70,20 +72,29 @@ impl GuiApp {
                 self.confirm_clear_logs = false;
             }
         } else if !self.settings.show_reload_dialog(ctx, &self.paths) {
-            self.history.show_detail(ctx, &mut self.desktop);
+            self.history
+                .show_detail(ctx, &mut self.desktop, &self.paths);
         }
     }
 
     fn ui_logs(&mut self, ui: &mut egui::Ui) {
         table_header().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("本次运行");
-                ui.colored_label(MUTED, format!("{} 条", self.desktop.state.logs.len()));
+                ui.strong("运行日志");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_search)
+                        .hint_text("搜索日志")
+                        .desired_width(200.0),
+                );
+                if !self.log_search.is_empty() && ui.add(quiet_button("重置")).clicked() {
+                    self.log_search.clear();
+                }
+                ui.colored_label(MUTED, format!("共 {} 条", self.desktop.state.logs.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             !self.desktop.state.logs.is_empty(),
-                            quiet_button("清空日志视图"),
+                            quiet_button("清空日志"),
                         )
                         .on_disabled_hover_text("当前没有日志")
                         .clicked()
@@ -108,8 +119,29 @@ impl GuiApp {
                             ui.label("当前没有日志");
                             ui.colored_label(MUTED, "新的运行事件会显示在这里。");
                         }
+                        let query = self.log_search.trim();
+                        let mut matched = false;
                         for line in &self.desktop.state.logs {
-                            ui.add(egui::Label::new(egui::RichText::new(line).monospace()).wrap());
+                            if !line.contains(query) {
+                                continue;
+                            }
+                            matched = true;
+                            ui.horizontal_top(|ui| {
+                                ui.style_mut().interaction.selectable_labels = true;
+                                if let Some((time, message)) = line.split_once("] ") {
+                                    ui.colored_label(
+                                        MUTED,
+                                        egui::RichText::new(time.trim_start_matches('['))
+                                            .monospace(),
+                                    );
+                                    ui.add(egui::Label::new(message).wrap());
+                                } else {
+                                    ui.add(egui::Label::new(line).wrap());
+                                }
+                            });
+                        }
+                        if !matched && !self.desktop.state.logs.is_empty() {
+                            ui.colored_label(MUTED, "没有匹配的日志");
                         }
                     });
             });
@@ -118,17 +150,13 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let bar = |padding| {
-            egui::Frame::new()
-                .fill(PANEL)
-                .inner_margin(egui::Margin::symmetric(16, padding))
-        };
+        let bar = egui::Frame::new()
+            .fill(PANEL)
+            .inner_margin(egui::Margin::symmetric(16, 8));
         egui::Panel::top("top_panel")
-            .frame(bar(8))
+            .frame(bar)
             .show(ui, |ui| self.ui_top(ui));
-        egui::Panel::bottom("status_panel")
-            .frame(bar(4))
-            .show(ui, |ui| self.ui_status(ui));
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(16))
             .show(ui, |ui| match self.tab {
@@ -142,7 +170,9 @@ impl eframe::App for GuiApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
-        self.settings.poll_task();
+        if self.settings.poll_task() {
+            self.desktop.action(DesktopAction::ApplySaved);
+        }
         self.desktop.tick(ctx);
         if self.desktop.take_history_changed() {
             self.history.request_refresh();

@@ -8,8 +8,8 @@ const HOVER: egui::Color32 = egui::Color32::from_rgb(26, 37, 55);
 const LINE: egui::Color32 = egui::Color32::from_rgb(37, 50, 68);
 pub(super) const TEXT: egui::Color32 = egui::Color32::from_rgb(221, 235, 255);
 pub(super) const MUTED: egui::Color32 = egui::Color32::from_rgb(143, 166, 191);
-const CONTROL_LINE: egui::Color32 = egui::Color32::from_rgb(127, 147, 171);
-const PRIMARY: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
+const CONTROL_LINE: egui::Color32 = egui::Color32::from_rgb(76, 98, 126);
+const PRIMARY: egui::Color32 = egui::Color32::from_rgb(105, 167, 255);
 pub(super) const SUCCESS: egui::Color32 = egui::Color32::from_rgb(16, 185, 129);
 pub(super) const WARNING: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
 pub(super) const DANGER: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
@@ -43,6 +43,8 @@ pub(super) fn install_theme(ctx: &egui::Context) {
         style.spacing.interact_size = egui::vec2(28.0, 32.0);
         style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.animation_time = 0.12;
+        // 普通文案不参与划词，只有需要复制的内容显式开启选择。
+        style.interaction.selectable_labels = false;
         let v = &mut style.visuals;
         v.override_text_color = Some(TEXT);
         v.panel_fill = CANVAS;
@@ -50,7 +52,7 @@ pub(super) fn install_theme(ctx: &egui::Context) {
         v.window_corner_radius = 12.into();
         v.extreme_bg_color = CANVAS;
         v.faint_bg_color = SURFACE;
-        v.selection.bg_fill = egui::Color32::from_rgb(21, 37, 61);
+        v.selection.bg_fill = egui::Color32::from_rgb(30, 56, 88);
         v.selection.stroke = Stroke::new(2.0, PRIMARY);
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
@@ -68,7 +70,7 @@ pub(super) fn install_theme(ctx: &egui::Context) {
             widget.weak_bg_fill = fill;
             widget.bg_stroke = stroke;
             widget.fg_stroke = Stroke::new(1.0, TEXT);
-            widget.corner_radius = 5.into();
+            widget.corner_radius = 7.into();
             widget.expansion = 0.0;
         }
     });
@@ -83,7 +85,9 @@ pub(super) fn section() -> egui::Frame {
 }
 
 pub(super) fn primary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(CANVAS).strong()).fill(PRIMARY)
+    egui::Button::new(egui::RichText::new(label).color(CANVAS).strong())
+        .fill(PRIMARY)
+        .stroke(egui::Stroke::NONE)
 }
 pub(super) fn subheading(ui: &mut egui::Ui, title: &str) {
     ui.label(egui::RichText::new(title).heading().size(15.0).strong());
@@ -95,7 +99,7 @@ pub(super) fn quiet_button(label: &str) -> egui::Button<'_> {
 
 pub(super) fn nav_button(label: &str, selected: bool) -> egui::Button<'_> {
     let text = if selected {
-        egui::RichText::new(label).strong()
+        egui::RichText::new(label).color(PRIMARY).strong()
     } else {
         egui::RichText::new(label).color(MUTED)
     };
@@ -141,9 +145,10 @@ pub(super) fn text_field(ui: &mut egui::Ui, value: &mut String, password: bool) 
 }
 
 pub(super) fn show_feedback(ui: &mut egui::Ui, feedback: &Feedback) {
-    ui.colored_label(
-        if feedback.error { DANGER } else { SUCCESS },
-        &feedback.text,
+    let color = if feedback.error { DANGER } else { SUCCESS };
+    ui.add(
+        egui::Label::new(egui::RichText::new(&feedback.text).color(color))
+            .selectable(feedback.error),
     );
 }
 

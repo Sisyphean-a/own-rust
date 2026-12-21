@@ -92,6 +92,7 @@ pub enum DesktopAction {
     Start,
     Stop,
     Restart,
+    ApplySaved,
     Command(EngineCommand),
     ClearLogs,
     Log(String),
@@ -108,6 +109,7 @@ pub struct DesktopController {
     no_proxy: bool,
     runtime: tokio::runtime::Runtime,
     pub state: DesktopState,
+    manually_stopped: bool,
     pending: Option<EngineCommand>,
     tx: mpsc::UnboundedSender<Message>,
     rx: mpsc::UnboundedReceiver<Message>,
@@ -125,6 +127,7 @@ impl DesktopController {
             tx,
             rx,
             state: DesktopState::default(),
+            manually_stopped: false,
             pending: None,
             runtime: Self::build_runtime()?,
             command_tx: None,
@@ -132,34 +135,36 @@ impl DesktopController {
         };
         result.log(format!("数据目录：{}", result.paths.root.display()));
         if config.sync.sync_switch_on {
-            result.start(config);
+            if let Err(error) = config.validate() {
+                result.failed("无法启动同步，请检查设置或查看日志。", &error.to_string());
+            } else if config.server.is_configured() {
+                result.start(config);
+            }
         }
         Ok(result)
     }
 
     pub fn handle(&mut self, action: DesktopAction) {
         match action {
-            DesktopAction::Start => match ClientConfig::load(&self.paths).and_then(|config| {
-                config.validate()?;
-                Ok(config)
-            }) {
-                Ok(config) => self.start(config),
-                Err(error) => {
-                    self.stop();
-                    self.failed("无法启动同步，请检查设置或查看日志。", &error.to_string());
+            DesktopAction::Start | DesktopAction::Restart | DesktopAction::ApplySaved => {
+                if let Err(error) = self.reload(action) {
+                    let message = format!("无法应用同步配置：{error:#}");
+                    self.log(&message);
+                    if self.state.running {
+                        self.state.feedback = Some(Feedback {
+                            text: format!("{message}。仍在使用原配置。"),
+                            error: true,
+                        });
+                    } else {
+                        self.state.connection_error = Some(message);
+                        self.state.status = Connection::Failed;
+                    }
                 }
-            },
-            DesktopAction::Stop => self.stop(),
-            DesktopAction::Restart => match ClientConfig::load(&self.paths).and_then(|config| {
-                config.validate()?;
-                Ok(config)
-            }) {
-                Ok(config) => self.restart(config),
-                Err(error) => {
-                    self.stop();
-                    self.failed("无法重启同步，请检查设置或查看日志。", &error.to_string());
-                }
-            },
+            }
+            DesktopAction::Stop => {
+                self.manually_stopped = true;
+                self.stop();
+            }
             DesktopAction::Command(command) => self.send_command(command),
             DesktopAction::ClearLogs => self.state.logs.clear(),
             DesktopAction::Log(message) => self.log(message),
@@ -177,18 +182,32 @@ impl DesktopController {
         }
     }
 
-    /// 彻底重启：关闭旧引擎、重建运行时，再按磁盘配置重新连接。
-    fn restart(&mut self, config: ClientConfig) {
-        self.stop();
-        match Self::build_runtime() {
-            Ok(runtime) => self.runtime = runtime,
-            Err(error) => {
-                self.failed("无法重启同步，请检查设置或查看日志。", &error.to_string());
-                return;
+    fn reload(&mut self, action: DesktopAction) -> anyhow::Result<()> {
+        let config = ClientConfig::load(&self.paths)?;
+        config.validate()?;
+        if matches!(action, DesktopAction::ApplySaved) {
+            if !config.server.is_configured() {
+                self.stop();
+                self.log("未设置远端地址，同步保持停止");
+                return Ok(());
+            }
+            if !self.state.running && (self.manually_stopped || !config.sync.sync_switch_on) {
+                return Ok(());
             }
         }
-        self.log("正在彻底重启同步");
+        anyhow::ensure!(config.server.is_configured(), "请先填写远端地址");
+        // 新运行时准备好后再关闭旧引擎，避免初始化失败打断现有连接。
+        let runtime = (self.state.running || matches!(action, DesktopAction::Restart))
+            .then(Self::build_runtime)
+            .transpose()?;
+        self.reset_engine();
+        if let Some(runtime) = runtime {
+            self.runtime = runtime;
+            self.log("正在重新加载配置并连接远端");
+        }
+        self.manually_stopped = false;
         self.start(config);
+        Ok(())
     }
 
     fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -199,14 +218,6 @@ impl DesktopController {
     }
 
     fn start(&mut self, config: ClientConfig) {
-        self.stop();
-        if let Err(error) = config.validate() {
-            self.failed("无法启动同步，请检查设置或查看日志。", &error.to_string());
-            return;
-        }
-        if !config.server.is_configured() {
-            return;
-        }
         let sync = &config.sync;
         self.state.active_server = Some(ActiveRemote {
             address: config.server.server_address.clone(),
@@ -268,6 +279,13 @@ impl DesktopController {
     }
 
     fn stop(&mut self) {
+        if self.state.status != Connection::Stopped {
+            self.log("已停止同步");
+        }
+        self.reset_engine();
+    }
+
+    fn reset_engine(&mut self) {
         if let Some(task) = self.engine_task.take() {
             task.abort();
         }
@@ -280,9 +298,6 @@ impl DesktopController {
         self.state.feedback = None;
         self.state.active_server = None;
         self.state.connection_error = None;
-        if self.state.status != Connection::Stopped {
-            self.log("已停止同步");
-        }
         self.state.status = Connection::Stopped;
     }
 
@@ -326,6 +341,11 @@ impl DesktopController {
     }
 
     pub fn tick(&mut self) {
+        // 先取结束快照，再收完该任务的消息，避免失败原因到达前短暂显示“已停止”。
+        let finished = self
+            .engine_task
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished);
         while let Ok(message) = self.rx.try_recv() {
             self.state.revision += 1;
             match message {
@@ -380,11 +400,7 @@ impl DesktopController {
                 },
             }
         }
-        if self
-            .engine_task
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
+        if finished {
             self.engine_task = None;
             self.command_tx = None;
             self.state.running = false;

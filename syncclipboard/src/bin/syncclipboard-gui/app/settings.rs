@@ -25,7 +25,7 @@ pub(super) struct Settings {
     settings_page: SettingsPage,
     settings_feedback: Option<Feedback>,
     connection_feedback: Option<Feedback>,
-    settings_task: Option<(SettingsAction, Instant, mpsc::Receiver<Feedback>)>,
+    settings_task: Option<(SettingsAction, Instant, mpsc::Receiver<tasks::TaskResult>)>,
     confirm_reload_config: bool,
     no_proxy: bool,
     max_file_mb: u64,
@@ -113,11 +113,11 @@ impl Settings {
                     if let Some((action, start, _)) = &self.settings_task {
                         task_status(ui, action.label(), *start);
                     } else if self.settings_feedback.is_none() {
-                        ui.colored_label(MUTED, "保存后，重新启动同步才会生效");
+                        ui.colored_label(MUTED, "保存后自动应用，不会恢复手动停止的同步");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(idle, primary("保存配置"))
+                            .add_enabled(idle, primary("保存并应用"))
                             .on_disabled_hover_text("请等待当前设置任务完成")
                             .clicked()
                         {
@@ -132,49 +132,39 @@ impl Settings {
                 });
             });
 
-        egui::Panel::left("settings_nav")
-            .exact_size(160.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
-            .show(ui, |ui| {
-                for (page, label) in [
-                    (SettingsPage::Remote, "远端连接"),
-                    (SettingsPage::Sync, "同步偏好"),
-                ] {
-                    if ui
-                        .add(
-                            nav_button(label, self.settings_page == page)
-                                .min_size(egui::vec2(ui.available_width(), 36.0))
-                                .right_text(egui::Atom::grow()),
-                        )
-                        .clicked()
-                    {
-                        self.settings_page = page;
-                    }
+        ui.horizontal(|ui| {
+            for (page, label) in [
+                (SettingsPage::Remote, "远端连接"),
+                (SettingsPage::Sync, "同步偏好"),
+            ] {
+                if ui
+                    .add(nav_button(label, self.settings_page == page))
+                    .clicked()
+                {
+                    self.settings_page = page;
                 }
-            });
+            }
+        });
         egui::ScrollArea::vertical()
             .id_salt(self.settings_page as u8)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(16, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width().min(760.0));
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        match self.settings_page {
-                            SettingsPage::Remote => self.ui_remote_settings(ui, idle),
-                            SettingsPage::Sync => {
-                                ui.add_enabled_ui(idle, |ui| self.ui_sync_settings(ui));
-                            }
+                super::super::theme::section().show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(920.0));
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    match self.settings_page {
+                        SettingsPage::Remote => self.ui_remote_settings(ui, idle),
+                        SettingsPage::Sync => {
+                            ui.add_enabled_ui(idle, |ui| self.ui_sync_settings(ui));
                         }
-                    });
+                    }
+                });
             });
     }
 
     fn ui_remote_settings(&mut self, ui: &mut egui::Ui, idle: bool) {
         ui.horizontal(|ui| {
-            subheading(ui, "远端连接");
+            subheading(ui, "服务器");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(idle, egui::Button::new("测试连接"))
@@ -184,7 +174,7 @@ impl Settings {
                 {
                     let (config, no_proxy) = (self.config.clone(), self.no_proxy);
                     self.run_settings_task(ui.ctx(), SettingsAction::Test, move || {
-                        match test_remote_connection(&config, no_proxy) {
+                        tasks::TaskResult::Other(match test_remote_connection(&config, no_proxy) {
                             Ok(()) => Feedback {
                                 text: "连接测试通过，未保存配置。".into(),
                                 error: false,
@@ -193,7 +183,7 @@ impl Settings {
                                 text: format!("连接测试失败：{error}。检查连接设置后重试。"),
                                 error: true,
                             },
-                        }
+                        })
                     });
                 }
             });
@@ -275,19 +265,21 @@ impl Settings {
                     .checkbox(&mut server.s3_force_path_style, "使用路径样式")
                     .changed();
             }
-            settings_group(ui, "网络与证书");
-            ui.columns(2, |cols| {
-                changed |= cols[0]
-                    .checkbox(&mut sync.use_system_proxy, "使用系统代理")
-                    .changed();
-                changed |= cols[1]
-                    .checkbox(&mut sync.ignore_certificate_errors, "忽略证书错误")
-                    .on_hover_text("仅用于可信测试环境；开启后无法验证服务器身份")
-                    .changed();
-                if sync.ignore_certificate_errors {
-                    cols[1].colored_label(WARNING, "已关闭服务器证书验证");
-                }
+            ui.add_space(8.0);
+            ui.collapsing("网络与证书", |ui| {
+                ui.columns(2, |cols| {
+                    changed |= cols[0]
+                        .checkbox(&mut sync.use_system_proxy, "使用系统代理")
+                        .changed();
+                    changed |= cols[1]
+                        .checkbox(&mut sync.ignore_certificate_errors, "忽略证书错误")
+                        .on_hover_text("仅用于可信测试环境；开启后无法验证服务器身份")
+                        .changed();
+                });
             });
+            if sync.ignore_certificate_errors {
+                ui.colored_label(WARNING, "已关闭服务器证书验证");
+            }
         })
         .response
         .on_disabled_hover_text("请等待当前设置任务完成");
@@ -298,10 +290,8 @@ impl Settings {
 
     fn ui_sync_settings(&mut self, ui: &mut egui::Ui) {
         let sync = &mut self.config.sync;
-        subheading(ui, "同步偏好");
-        ui.separator();
         ui.columns(2, |cols| {
-            cols[0].strong("自动同步");
+            subheading(&mut cols[0], "自动同步");
             cols[0].checkbox(&mut sync.sync_switch_on, "自动同步剪贴板");
             cols[0]
                 .checkbox(&mut sync.history_sync_on, "自动同步历史记录")
@@ -310,7 +300,7 @@ impl Settings {
             cols[0].checkbox(&mut sync.pull_switch_on, "拉取远端剪贴板");
             cols[0].checkbox(&mut sync.do_not_upload_when_cut, "剪切时不上传");
 
-            cols[1].strong("频率与大小");
+            subheading(&mut cols[1], "频率与大小");
             cols[1].columns(2, |cols| {
                 let label = field_label(&mut cols[0], "轮询间隔");
                 cols[0]

@@ -13,24 +13,7 @@ use super::SyncEngine;
 
 impl SyncEngine {
     pub(super) async fn write_profile_to_clipboard(&self, profile: &mut Profile) -> Result<()> {
-        let local = profile.localize().await?;
-        let content = match profile {
-            Profile::Text(_) => ClipboardWrite::Text(local.text),
-            Profile::Image(_) => {
-                let path = local
-                    .file_paths
-                    .first()
-                    .ok_or_else(|| anyhow!("图片 profile 缺少本地文件"))?;
-                let bytes = tokio::fs::read(path).await?;
-                ClipboardWrite::ImagePng(bytes)
-            }
-            Profile::File(_) | Profile::Group(_) => {
-                if local.file_paths.iter().any(|path| !path.exists()) {
-                    bail!("写入剪贴板的文件不存在");
-                }
-                ClipboardWrite::Files(local.file_paths)
-            }
-        };
+        let content = ClipboardWrite::from_profile(profile).await?;
         let clipboard = self.clipboard.clone();
         let mut last_error = None;
         for attempt in 0..2 {

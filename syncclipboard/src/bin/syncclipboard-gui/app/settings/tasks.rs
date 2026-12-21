@@ -26,30 +26,39 @@ impl SettingsAction {
     }
 }
 
+pub(super) enum TaskResult {
+    Saved(Feedback),
+    Other(Feedback),
+}
+
 impl Settings {
-    pub(in crate::app) fn poll_task(&mut self) {
+    pub(in crate::app) fn poll_task(&mut self) -> bool {
         if let Some((action, _, result)) = &self.settings_task {
             let action = *action;
             let feedback = match result.try_recv() {
                 Ok(feedback) => Some(feedback),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Feedback {
+                Err(mpsc::TryRecvError::Disconnected) => Some(TaskResult::Other(Feedback {
                     text: "设置任务异常结束，请重试。".into(),
                     error: true,
-                }),
+                })),
             };
-            if let Some(feedback) = feedback {
+            if let Some(result) = feedback {
                 self.settings_task = None;
+                let saved = matches!(result, TaskResult::Saved(_));
+                let (TaskResult::Saved(feedback) | TaskResult::Other(feedback)) = result;
                 *self.settings_result(action) = Some(feedback);
+                return saved;
             }
         }
+        false
     }
 
     pub(super) fn run_settings_task(
         &mut self,
         ctx: &egui::Context,
         action: SettingsAction,
-        work: impl FnOnce() -> Feedback + Send + 'static,
+        work: impl FnOnce() -> TaskResult + Send + 'static,
     ) {
         *self.settings_result(action) = None;
         let (tx, rx) = mpsc::channel();
@@ -83,27 +92,34 @@ pub(super) fn task_status(ui: &mut egui::Ui, label: &str, started: Instant) {
     ui.colored_label(MUTED, label);
 }
 
-pub(super) fn save_settings(config: ClientConfig, paths: AppPaths) -> Feedback {
+pub(super) fn save_settings(config: ClientConfig, paths: AppPaths) -> TaskResult {
     if let Err(error) = config.validate().and_then(|_| config.save(&paths)) {
-        return Feedback {
+        return TaskResult::Other(Feedback {
             text: format!("无法保存配置：{error}。请检查设置后重试。"),
             error: true,
-        };
+        });
     }
-    match set_autostart(
-        config.sync.start_at_login,
-        &paths.root,
-        AutostartTarget::Desktop,
-    ) {
-        Ok(()) => Feedback {
-            text: "已保存配置。重新启动同步后生效。".into(),
-            error: false,
+    TaskResult::Saved(
+        match set_autostart(
+            config.sync.start_at_login,
+            &paths.root,
+            AutostartTarget::Desktop,
+        ) {
+            Ok(()) => Feedback {
+                text: if config.server.is_configured() {
+                    "配置已保存。"
+                } else {
+                    "配置已保存。未填写远端地址，同步已停止。"
+                }
+                .into(),
+                error: false,
+            },
+            Err(error) => Feedback {
+                text: format!("配置已保存，但开机启动设置失败：{error}。请检查系统权限后重试。"),
+                error: true,
+            },
         },
-        Err(error) => Feedback {
-            text: format!("配置已保存，但开机启动设置失败：{error}。请检查系统权限后重试。"),
-            error: true,
-        },
-    }
+    )
 }
 
 pub(super) fn test_remote_connection(config: &ClientConfig, no_proxy: bool) -> anyhow::Result<()> {
