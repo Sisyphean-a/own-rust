@@ -1,3 +1,5 @@
+pub(super) mod compression;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,6 +99,7 @@ impl Store {
                  recency INTEGER NOT NULL
              );",
         )?;
+        compression::init(&db)?;
         upgrade_folder_kinds(&db)?;
         Ok(Self(db, Default::default()))
     }
@@ -205,7 +208,10 @@ impl Store {
     }
 
     pub fn promote(&self, id: i64) -> Result<()> {
-        touch(&self.0, id)
+        let tx = self.0.unchecked_transaction()?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn open_preview(path: &Path) -> Result<Self> {
@@ -437,6 +443,12 @@ fn touch(db: &Connection, id: i64) -> Result<()> {
                         COALESCE((SELECT MAX(id) FROM clips), 0)) + 1)
          ON CONFLICT(clip_id) DO UPDATE SET recency = excluded.recency",
         [id],
+    )?;
+    db.execute(
+        "INSERT INTO clip_images (clip_id, last_used)
+         SELECT id, unixepoch() FROM clips WHERE id = ?1 AND kind = ?2
+         ON CONFLICT(clip_id) DO UPDATE SET last_used = excluded.last_used",
+        params![id, Kind::Image as i64],
     )?;
     Ok(())
 }

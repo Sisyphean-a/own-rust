@@ -26,12 +26,12 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
     let root = paths.root.clone();
     let exe = std::env::current_exe().context("无法定位桌面程序")?;
     let tray = DesktopTray::new().context("无法创建系统托盘")?;
-    let mut controller = DesktopController::new(paths, no_proxy)?;
+    let mut controller = DesktopController::new(paths.clone(), no_proxy)?;
     let mut tray = tray;
     if let Err(error) = tray.sync_state(controller.state.running) {
         controller.handle(DesktopAction::Log(format!("无法更新托盘菜单：{error:#}")));
     }
-    let mut history = match QuickHistory::new(&root) {
+    let mut history = match QuickHistory::new(paths) {
         Ok(history) => {
             if history.waiting_for_hotkey() {
                 controller.handle(DesktopAction::Log(

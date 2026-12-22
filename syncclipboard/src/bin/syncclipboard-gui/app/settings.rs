@@ -30,6 +30,8 @@ pub(super) struct Settings {
     no_proxy: bool,
     max_file_mb: u64,
     show_password: bool,
+    #[cfg(windows)]
+    local_savings: Result<u64, String>,
 }
 
 impl Settings {
@@ -45,6 +47,8 @@ impl Settings {
             no_proxy,
             max_file_mb,
             show_password: false,
+            #[cfg(windows)]
+            local_savings: Ok(0),
         }
     }
 
@@ -142,6 +146,11 @@ impl Settings {
                     .clicked()
                 {
                     self.settings_page = page;
+                    #[cfg(windows)]
+                    if page == SettingsPage::Sync {
+                        self.local_savings = crate::quick_history::saved_bytes(&paths.root)
+                            .map_err(|e| e.to_string());
+                    }
                 }
             }
         });
@@ -299,6 +308,31 @@ impl Settings {
             cols[0].checkbox(&mut sync.push_switch_on, "上传本机剪贴板");
             cols[0].checkbox(&mut sync.pull_switch_on, "拉取远端剪贴板");
             cols[0].checkbox(&mut sync.do_not_upload_when_cut, "剪切时不上传");
+            #[cfg(windows)]
+            {
+                let ui = &mut cols[0];
+                settings_group(ui, "本地快捷剪贴板");
+                ui.checkbox(
+                    &mut sync.compress_local_images,
+                    "自动压缩 24 小时未使用的图片",
+                );
+                ui.colored_label(
+                    MUTED,
+                    "仅处理本机副本。照片可能轻微损失画质，关闭后不会还原。",
+                );
+                match &self.local_savings {
+                    Ok(bytes) => {
+                        ui.colored_label(
+                            MUTED,
+                            format!("现有图片已节省 {:.1} MiB", *bytes as f64 / 1_048_576.0),
+                        );
+                    }
+                    Err(error) => {
+                        ui.colored_label(WARNING, "暂时无法读取节省空间")
+                            .on_hover_text(error);
+                    }
+                }
+            }
 
             subheading(&mut cols[1], "频率与大小");
             cols[1].columns(2, |cols| {

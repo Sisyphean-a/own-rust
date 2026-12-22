@@ -11,6 +11,8 @@
 
 ## 稳定规则
 
+- [本地图片压缩](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history/compression.rs)仅在显式启用后处理快捷面板内嵌图片，绝不改动路径指向的文件或同步历史。复制和成功回贴更新使用时间，浏览不算使用；旧库仅有排序序号，升级时从当前时间起算。满 24 小时且空闲时才可压缩，分辨率不变，节省至少 10% 才替换，已处理副本不重复压缩。关闭开关不恢复画质。
+
 - 对外协议以官方 SyncClipboard 实现为准：HTTP 路径、JSON 字段名与大小写、Basic 认证、WebDAV 方法、`X-SyncClipboard-Transfer-Data-Hash` 头、SignalR `/SyncClipboardHub` 的 JSON 消息必须一致。
 - 所有 SHA-256 对外规范化时使用 64 位大写十六进制；比较大小写不敏感。
 - 历史更新使用 `version` 与 `lastModified` 共同判定：两者时间差在 5 分钟内时以版本号为准，否则以较新的修改时间为准。

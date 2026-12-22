@@ -34,6 +34,7 @@ use windows::core::{HSTRING, w};
 
 pub use panel::run_panel;
 use store::Store;
+pub(crate) use store::compression::saved_bytes;
 
 const HOTKEY_ID: i32 = 0x5343;
 
@@ -52,17 +53,19 @@ pub(super) struct QuickHistory {
     wake: Option<SyncSender<()>>,
     errors: Receiver<String>,
     worker: Option<JoinHandle<()>>,
+    compression: store::compression::Worker,
     panel: Option<Child>,
 }
 
 impl QuickHistory {
-    pub fn new(root: &Path) -> Result<Self> {
+    pub fn new(paths: syncclipboard::client::config::AppPaths) -> Result<Self> {
         let clipboard = create_clipboard();
         let window = Listener::new()?;
         let hotkey = Hotkey::register(VK_OEM_3)?;
-        let mut store = Store::open(&db_path(root))?;
+        let mut store = Store::open(&db_path(&paths.root))?;
         let (wake, changed) = mpsc::sync_channel(1);
         let (report, errors) = mpsc::channel();
+        let compression = store::compression::Worker::start(paths, report.clone())?;
         let worker = thread::Builder::new()
             .name("local-clipboard".into())
             .spawn(move || {
@@ -96,6 +99,7 @@ impl QuickHistory {
             wake: Some(wake),
             errors,
             worker: Some(worker),
+            compression,
             panel: None,
         };
         history.capture();
@@ -179,6 +183,7 @@ impl Drop for QuickHistory {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.compression.stop();
         self.wake.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
