@@ -1,5 +1,6 @@
 //! 官方 SyncClipboard HTTP / WebDAV API 路由。
 
+mod file_sync;
 mod history;
 mod history_upload;
 mod response;
@@ -16,6 +17,9 @@ use crate::server::auth::require_basic_auth;
 use crate::server::signalr;
 use crate::server::state::ServerState;
 
+use file_sync::{
+    apply_file_sync_change, get_file_sync_data, get_file_sync_history, list_file_sync_heads,
+};
 use history::{
     clear_history, get_history, get_history_data, query_history, statistics, update_history,
 };
@@ -41,6 +45,10 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/history/{profile_id}", get(get_history))
         .route("/api/history/{profile_id}/data", get(get_history_data))
         .route("/api/history/{type}/{hash}", patch(update_history))
+        .route("/api/file-sync/heads", get(list_file_sync_heads))
+        .route("/api/file-sync/history", get(get_file_sync_history))
+        .route("/api/file-sync/data", get(get_file_sync_data))
+        .route("/api/file-sync/change", post(apply_file_sync_change))
         .merge(signalr::router())
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(

@@ -51,6 +51,7 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
         }
     };
     let mut viewer = None;
+    let mut last_conflict = None;
     if show {
         open_viewer(&mut viewer, &mut controller, &exe, &root, no_proxy);
     }
@@ -99,6 +100,16 @@ pub(super) fn run(paths: AppPaths, no_proxy: bool, show: bool) -> anyhow::Result
             }
         }
         controller.tick();
+        let conflict = controller
+            .state
+            .files
+            .conflicts
+            .first()
+            .map(|c| (c.task.clone(), c.path.clone(), c.version, c.local.clone()));
+        if conflict.is_some() && conflict != last_conflict && viewer.is_none() {
+            open_viewer(&mut viewer, &mut controller, &exe, &root, no_proxy);
+        }
+        last_conflict = conflict;
         for action in tray.actions() {
             match action {
                 TrayAction::Toggle => controller.handle(if controller.state.running {

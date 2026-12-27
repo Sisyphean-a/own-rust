@@ -16,6 +16,8 @@
 
 ## 实现职责
 
+- 桌面端的[配置文件同步](../../../syncclipboard/src/client/file_sync.rs)由 `DesktopController` 独立调度，不依赖剪贴板连接或管理窗口。它与 Rust 服务端共用 `core::file_sync`，在原认证下扩展 `/api/file-sync/`，不改变官方剪贴板契约。[版本库](../../../syncclipboard/src/server/file_sync.rs)使用独立 SQLite 和内容目录，备份或迁移时必须同时保留 `server/data/file_sync.db` 和 `server/file_sync/blobs/`，不套用剪贴板清理策略。
+
 - [`core::profile`](../../../syncclipboard/src/core/profile.rs) 保留统一入口；本地内容校验、持久化路径和传输文件生命周期分别由内部模块负责，多文件组清单与 ZIP 处理归 `group`。
 - [`client::sync`](../../../syncclipboard/src/client/sync.rs) 编排剪贴板上传、拉取、远端事件与历史同步；底层请求和存储适配留在 `client::api`、`client::remote`，数据落库和合并留在 `client::history`。
 - [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。

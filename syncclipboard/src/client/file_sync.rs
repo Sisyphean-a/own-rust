@@ -1,0 +1,483 @@
+//! 配置文件同步独立于剪贴板；一次只由一个后台任务推进基线。
+mod disk;
+#[cfg(feature = "gui")]
+mod worker;
+use super::{
+    api::OfficialClient,
+    config::{AppPaths, ClientConfig, ServerType},
+    file_merge,
+};
+use crate::core::file_sync::{Change, Head};
+use crate::core::hash::sha256_hex_upper as digest;
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+#[cfg(feature = "gui")]
+pub(crate) use worker::Worker;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Task {
+    pub name: String,
+    pub root: PathBuf,
+    pub include: Vec<String>,
+}
+impl Task {
+    fn accepts(&self, path: &str) -> bool {
+        self.include.iter().any(|s| {
+            if s.ends_with('/') {
+                path.starts_with(s)
+            } else {
+                s == path
+            }
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Conflict {
+    pub task: String,
+    pub path: String,
+    pub version: i64,
+    pub local: Option<String>,
+    pub remote: Option<String>,
+    pub preview: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Status {
+    pub scope: String,
+    pub tasks: Vec<Task>,
+    pub available: Vec<String>,
+    pub files: Vec<Head>,
+    pub history: Vec<Head>,
+    pub conflicts: Vec<Conflict>,
+    pub message: String,
+    pub action_error: String,
+}
+#[derive(Serialize, Deserialize)]
+pub enum Action {
+    Refresh,
+    Join(Task),
+    Leave(String),
+    Choose(Conflict, bool),
+    History(String, String),
+    Restore(Head, i64),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Binding {
+    base: BTreeMap<String, Head>,
+    task: Task,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Store {
+    bindings: BTreeMap<String, Binding>,
+}
+
+pub struct Session {
+    api: OfficialClient,
+    dir: PathBuf,
+    store: Store,
+    status: Status,
+    device: String,
+    dirty: bool,
+    pending: BTreeMap<(String, String), Option<String>>,
+}
+impl Session {
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+    pub async fn open(paths: &AppPaths, c: &ClientConfig, no_proxy: bool) -> Result<Self> {
+        let s = &c.server;
+        ensure!(
+            s.is_configured() && matches!(s.server_type, ServerType::Official),
+            "请先配置 Rust SyncClipboard 服务端"
+        );
+        let api = OfficialClient::new(
+            &s.server_address,
+            &s.user_name,
+            &s.password,
+            c.sync.ignore_certificate_errors,
+            c.sync.timeout_seconds,
+            no_proxy || !c.sync.use_system_proxy,
+        )
+        .await?;
+        let scope = digest(format!("{}\n{}", api.base_url(), api.username()).as_bytes());
+        let dir = paths.data_dir.join("file-sync").join(&scope);
+        let db = dir.join("state.json");
+        let store = if db.try_exists()? {
+            serde_json::from_slice(&fs::read(db)?)?
+        } else {
+            Store::default()
+        };
+        let device = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "desktop".into());
+        let mut result = Self {
+            api,
+            dir,
+            store,
+            status: Status {
+                scope,
+                ..Default::default()
+            },
+            device,
+            dirty: false,
+            pending: Default::default(),
+        };
+        result.tasks();
+        Ok(result)
+    }
+    fn tasks(&mut self) {
+        self.status.tasks = self
+            .store
+            .bindings
+            .values()
+            .map(|v| v.task.clone())
+            .collect();
+    }
+    fn save(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(temp.as_file_mut(), &self.store)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.dir.join("state.json"))?;
+        Ok(())
+    }
+    fn bind(&mut self, mut task: Task) -> Result<()> {
+        ensure!(
+            !task.name.trim().is_empty() && !task.include.is_empty(),
+            "请输入名称和同步清单"
+        );
+        ensure!(
+            task.root.is_absolute() && task.root.is_dir(),
+            "请选择存在的绝对目录"
+        );
+        task.root = task.root.canonicalize()?;
+        fs::create_dir_all(&self.dir)?;
+        let data = self
+            .dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .canonicalize()?;
+        ensure!(
+            !task.root.starts_with(&data) && !data.starts_with(&task.root),
+            "不能与客户端数据目录重叠"
+        );
+        for entry in &task.include {
+            disk::valid(entry.strip_suffix('/').unwrap_or(entry))?;
+        }
+        for other in &self.status.tasks {
+            ensure!(
+                task.name != other.name
+                    && !task.root.starts_with(&other.root)
+                    && !other.root.starts_with(&task.root),
+                "任务名重复或目录重叠"
+            );
+        }
+        disk::scan(&task, &mut BTreeSet::new())?;
+        let name = task.name.clone();
+        self.store.bindings.insert(
+            name.clone(),
+            Binding {
+                task,
+                base: Default::default(),
+            },
+        );
+        if let Err(e) = self.save() {
+            self.store.bindings.remove(&name);
+            return Err(e);
+        }
+        self.tasks();
+        Ok(())
+    }
+    async fn download(&self, hash: Option<&String>) -> Result<Option<Vec<u8>>> {
+        let Some(hash) = hash else { return Ok(None) };
+        let mut response = self
+            .api
+            .file_request(Method::GET, "data")?
+            .query(&[("hash", hash)])
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= disk::MAX, "下载超过 4 MiB");
+            bytes.extend_from_slice(&chunk);
+        }
+        ensure!(digest(&bytes) == *hash, "下载校验失败");
+        Ok(Some(bytes))
+    }
+    async fn push(&self, task: &Task, path: &str, base: i64, data: Option<&[u8]>) -> Result<Head> {
+        let change = Change {
+            task: task.name.clone(),
+            path: path.into(),
+            base,
+            data: data.map(|b| STANDARD.encode(b)),
+            device: self.device.clone(),
+        };
+        let head: Head = self
+            .api
+            .file_request(Method::POST, "change")?
+            .json(&change)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            head.task == task.name
+                && head.path == path
+                && head.version > base
+                && head.hash == data.map(digest),
+            "服务端提交结果不一致"
+        );
+        Ok(head)
+    }
+    async fn reconcile(
+        &mut self,
+        task: &Task,
+        path: &str,
+        remote: Option<&Head>,
+        choice: Option<&(Conflict, bool)>,
+        previous: Option<Conflict>,
+    ) -> Result<()> {
+        let base = self.store.bindings[&task.name].base.get(path);
+        let local = disk::read(task, path)?;
+        let hash = local.as_deref().map(digest);
+        let version = remote.map_or(0, |h| h.version);
+        let key = (task.name.clone(), path.to_string());
+        let unchanged = base.is_some_and(|h| h.hash == hash);
+        if let Some(b) = base {
+            ensure!(
+                version > b.version
+                    || (version == b.version && remote.is_some_and(|r| r.hash == b.hash)),
+                "远端版本缺失或回退，拒绝覆盖"
+            );
+        }
+        let equal = remote.map_or(hash.is_none(), |r| r.hash == hash);
+        if equal || unchanged || (local.is_none() && base.is_none()) {
+            self.pending.remove(&key);
+        } else if self.pending.insert(key.clone(), hash.clone()) != Some(hash.clone()) {
+            return Ok(());
+        }
+        let head = if equal {
+            if base.is_some_and(|h| h.version == version) || remote.is_none() {
+                return Ok(());
+            }
+            remote.unwrap().clone()
+        } else if remote.is_none() || base.is_some_and(|h| h.version == version) {
+            self.push(task, path, version, local.as_deref()).await?
+        } else {
+            let r = remote.unwrap();
+            if let Some(c) = previous
+                && c.version == version
+                && c.local == hash
+                && c.remote == r.hash
+                && choice.is_none_or(|(selected, _)| selected != &c)
+            {
+                self.status.conflicts.push(c);
+                return Ok(());
+            }
+            let bytes = self.download(r.hash.as_ref()).await?;
+            let chosen = choice
+                .filter(|(c, _)| {
+                    c.task == task.name
+                        && c.path == path
+                        && c.version == version
+                        && c.local == hash
+                        && c.remote == r.hash
+                })
+                .map(|(_, v)| *v);
+            if unchanged || (base.is_none() && local.is_none()) || chosen == Some(false) {
+                disk::replace(
+                    task,
+                    path,
+                    &local,
+                    bytes.as_deref(),
+                    &self.dir.join("backups"),
+                )?;
+                r.clone()
+            } else if chosen == Some(true) {
+                ensure!(disk::read(task, path)? == local, "文件已变化，请重新选择");
+                self.push(task, path, version, local.as_deref()).await?
+            } else {
+                let merged = if let (Some(old), Some(l), Some(d)) =
+                    (base.and_then(|b| b.hash.as_ref()), &local, &bytes)
+                {
+                    let raw = self.download(Some(old)).await?.unwrap();
+                    file_merge::merge(path, &raw, l, d)
+                } else {
+                    None
+                };
+                if let Some(m) = merged {
+                    let h = self.push(task, path, version, Some(&m)).await?;
+                    disk::replace(task, path, &local, Some(&m), &self.dir.join("backups"))?;
+                    h
+                } else {
+                    let preview = file_merge::diff(
+                        local.as_deref().unwrap_or_default(),
+                        bytes.as_deref().unwrap_or_default(),
+                    );
+                    self.status.conflicts.push(Conflict {
+                        task: task.name.clone(),
+                        path: path.into(),
+                        version,
+                        local: hash,
+                        remote: r.hash.clone(),
+                        preview,
+                    });
+                    return Ok(());
+                }
+            }
+        };
+        self.pending.remove(&key);
+        self.dirty = true;
+        self.store
+            .bindings
+            .get_mut(&task.name)
+            .unwrap()
+            .base
+            .insert(path.into(), head);
+        Ok(())
+    }
+    async fn cycle(&mut self, choice: Option<(Conflict, bool)>) -> Result<()> {
+        let heads: Vec<Head> = self
+            .api
+            .file_request(Method::GET, "heads")?
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        self.status.available = heads
+            .iter()
+            .map(|h| h.task.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.status.files.clear();
+        let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.status.conflicts)
+            .into_iter()
+            .map(|c| ((c.task.clone(), c.path.clone()), c))
+            .collect();
+        let mut errors = Vec::new();
+        for task in self.status.tasks.clone() {
+            let mut names: BTreeSet<_> = self.store.bindings[&task.name]
+                .base
+                .keys()
+                .cloned()
+                .collect();
+            if let Err(e) = disk::scan(&task, &mut names) {
+                errors.push(format!("{}：{e:#}", task.name));
+                continue;
+            }
+            let mut remote = BTreeMap::new();
+            for h in heads
+                .iter()
+                .filter(|h| h.task == task.name && task.accepts(&h.path))
+            {
+                remote.insert(h.path.clone(), h);
+                names.insert(h.path.clone());
+            }
+            let mut folded = BTreeSet::new();
+            if !names.iter().all(|n| folded.insert(n.to_lowercase())) {
+                errors.push(format!("{}：存在仅大小写不同的路径", task.name));
+                continue;
+            }
+            for path in names {
+                if let Err(e) = self
+                    .reconcile(
+                        &task,
+                        &path,
+                        remote.get(&path).copied(),
+                        choice.as_ref(),
+                        previous.remove(&(task.name.clone(), path.clone())),
+                    )
+                    .await
+                {
+                    errors.push(format!("{path}：{e:#}"));
+                }
+            }
+            self.status
+                .files
+                .extend(self.store.bindings[&task.name].base.values().cloned());
+        }
+        if self.dirty {
+            self.save()?;
+            self.dirty = false;
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("；"));
+        }
+        Ok(())
+    }
+    pub async fn command(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Refresh => {}
+            Action::Join(t) => self.bind(t)?,
+            Action::Leave(name) => {
+                if let Some(old) = self.store.bindings.remove(&name)
+                    && let Err(e) = self.save()
+                {
+                    self.store.bindings.insert(name, old);
+                    return Err(e);
+                }
+                self.tasks();
+                self.status.history.clear();
+                self.status.conflicts.retain(|c| c.task != name);
+                self.status.files.retain(|h| h.task != name);
+                self.pending.retain(|(n, _), _| *n != name);
+                return Ok(());
+            }
+            Action::Choose(c, v) => {
+                ensure!(self.status.conflicts.contains(&c), "冲突已变化，请重新检查");
+                return self.cycle(Some((c, v))).await;
+            }
+            Action::History(task, path) => {
+                self.status.history = self
+                    .api
+                    .file_request(Method::GET, "history")?
+                    .query(&[("task", task), ("path", path)])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                self.status
+                    .history
+                    .sort_by_key(|h| std::cmp::Reverse(h.version));
+                return Ok(());
+            }
+            Action::Restore(h, version) => {
+                let task = self
+                    .status
+                    .tasks
+                    .iter()
+                    .find(|t| t.name == h.task && t.accepts(&h.path))
+                    .context("任务已移除")?;
+                let base = self.store.bindings[&task.name]
+                    .base
+                    .get(&h.path)
+                    .context("需要先同步")?;
+                ensure!(
+                    base.version == version
+                        && disk::read(task, &h.path)?.as_deref().map(digest) == base.hash,
+                    "文件已改变，请先完成同步"
+                );
+                let old = self.download(h.hash.as_ref()).await?;
+                self.push(task, &h.path, version, old.as_deref()).await?;
+                self.status.history.clear();
+            }
+        }
+        self.cycle(None).await
+    }
+}

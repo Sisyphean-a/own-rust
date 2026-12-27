@@ -158,6 +158,18 @@ impl ServerConfig {
         self.data_root().join("SyncClipboard.json")
     }
 
+    pub fn file_sync_dir(&self) -> PathBuf {
+        self.data_root().join("file_sync")
+    }
+
+    pub fn file_sync_blob_dir(&self) -> PathBuf {
+        self.file_sync_dir().join("blobs")
+    }
+
+    pub fn file_sync_db_path(&self) -> PathBuf {
+        self.data_root().join("data").join("file_sync.db")
+    }
+
     pub fn temp_dir(&self) -> PathBuf {
         self.data_root().join("tmp")
     }
@@ -167,6 +179,8 @@ impl ServerConfig {
             self.data_root(),
             self.file_dir(),
             self.history_dir(),
+            self.file_sync_dir(),
+            self.file_sync_blob_dir(),
             self.data_root().join("data"),
             self.temp_dir(),
         ] {

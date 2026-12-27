@@ -10,7 +10,7 @@
 
 | 上下文 | 所有者 | 适用范围 | 入口 |
 | --- | --- | --- | --- |
-| `syncclipboard` | SyncClipboard 兼容重写能力 | `syncclipboard/` 的剪贴板内容模型、官方协议同步、历史记录和服务端行为 | [syncclipboard.md](contexts/syncclipboard.md) |
+| `syncclipboard` | SyncClipboard 兼容重写能力 | `syncclipboard/` 的剪贴板内容模型、官方协议同步、历史记录、配置文件同步和服务端行为 | [syncclipboard.md](contexts/syncclipboard.md) |
 
 包是实现边界；领域上下文只由语义所有权决定。各子项目之间没有默认共享的业务术语或跨包协议。
 

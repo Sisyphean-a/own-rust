@@ -138,6 +138,17 @@ impl OfficialClient {
         self.ignore_certificate_errors
     }
 
+    pub(crate) fn file_request(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+    ) -> ApiResult<reqwest::RequestBuilder> {
+        Ok(self
+            .http
+            .request(method, self.endpoint(&format!("api/file-sync/{route}"))?)
+            .header(AUTHORIZATION, self.authorization.clone()))
+    }
+
     fn endpoint(&self, relative: &str) -> ApiResult<Url> {
         self.base
             .join(relative)

@@ -61,6 +61,7 @@ pub struct ActiveRemote {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DesktopState {
+    pub files: super::file_sync::Status,
     pub status: Connection,
     pub connection_error: Option<String>,
     pub active_server: Option<ActiveRemote>,
@@ -89,6 +90,7 @@ impl DesktopState {
 
 #[derive(Serialize, Deserialize)]
 pub enum DesktopAction {
+    Files(String, super::file_sync::Action),
     Start,
     Stop,
     Restart,
@@ -105,6 +107,7 @@ enum Message {
 }
 
 pub struct DesktopController {
+    files: super::file_sync::Worker,
     paths: AppPaths,
     no_proxy: bool,
     runtime: tokio::runtime::Runtime,
@@ -122,6 +125,7 @@ impl DesktopController {
         let config = ClientConfig::load(&paths)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut result = Self {
+            files: super::file_sync::Worker::new(paths.clone(), no_proxy)?,
             paths,
             no_proxy,
             tx,
@@ -168,6 +172,11 @@ impl DesktopController {
             DesktopAction::Command(command) => self.send_command(command),
             DesktopAction::ClearLogs => self.state.logs.clear(),
             DesktopAction::Log(message) => self.log(message),
+            DesktopAction::Files(scope, action) => {
+                if self.files.commands.send((scope, action)).is_err() {
+                    self.state.files.message = "文件同步后台已退出".into();
+                }
+            }
         }
         self.state.revision += 1;
     }
@@ -341,6 +350,10 @@ impl DesktopController {
     }
 
     pub fn tick(&mut self) {
+        if self.files.updates.has_changed().unwrap_or(false) {
+            self.state.files = self.files.updates.borrow_and_update().clone();
+            self.state.revision += 1;
+        }
         // 先取结束快照，再收完该任务的消息，避免失败原因到达前短暂显示“已停止”。
         let finished = self
             .engine_task

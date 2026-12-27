@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod file_sync;
 pub mod history;
 pub mod signalr;
 pub mod state;

@@ -28,6 +28,7 @@ impl GuiApp {
             for (tab, label) in [
                 (Tab::Overview, "概览"),
                 (Tab::History, "历史"),
+                (Tab::Files, "文件同步"),
                 (Tab::Logs, "日志"),
                 (Tab::Settings, "设置"),
             ] {

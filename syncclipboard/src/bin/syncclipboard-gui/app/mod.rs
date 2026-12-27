@@ -1,4 +1,5 @@
 mod desktop;
+mod files;
 mod history;
 mod overview;
 mod settings;
@@ -17,6 +18,7 @@ use settings::Settings;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
+    Files,
     History,
     Settings,
     Logs,
@@ -27,6 +29,7 @@ pub(super) struct GuiApp {
     settings: Settings,
     desktop: DesktopSession,
     history: HistoryPage,
+    files: files::Page,
     tab: Tab,
     log_search: String,
     confirm_clear_logs: bool,
@@ -45,6 +48,7 @@ impl GuiApp {
             settings,
             desktop,
             history: HistoryPage::new(),
+            files: files::Page::default(),
             tab: Tab::Overview,
             log_search: String::new(),
             confirm_clear_logs: false,
@@ -161,11 +165,13 @@ impl eframe::App for GuiApp {
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(16))
             .show(ui, |ui| match self.tab {
                 Tab::Overview => self.ui_overview(ui),
+                Tab::Files => self.files.show(ui,&mut self.desktop),
                 Tab::History => self.history.show(ui, &self.paths, &mut self.desktop),
                 Tab::Settings => self.settings.show(ui, &self.paths),
                 Tab::Logs => self.ui_logs(ui),
             });
         self.show_confirmation_or_detail(ui.ctx());
+        self.files.popup(ui.ctx(),&mut self.desktop);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

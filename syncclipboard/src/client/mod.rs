@@ -5,6 +5,8 @@ pub mod clipboard;
 pub mod config;
 #[cfg(feature = "gui")]
 pub mod desktop;
+mod file_merge;
+pub mod file_sync;
 pub mod history;
 pub mod notify;
 pub mod platform;
