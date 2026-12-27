@@ -1,5 +1,7 @@
 //! 配置文件同步独立于剪贴板；一次只由一个后台任务推进基线。
+mod catalog;
 mod disk;
+pub use catalog::{Offer, SelectionInfo, browse, sensitive};
 #[cfg(feature = "gui")]
 mod worker;
 use super::{
@@ -51,7 +53,8 @@ pub struct Conflict {
 pub struct Status {
     pub scope: String,
     pub tasks: Vec<Task>,
-    pub available: Vec<String>,
+    pub available: Vec<Offer>,
+    pub totals: BTreeMap<String, (usize, u64)>,
     pub files: Vec<Head>,
     pub history: Vec<Head>,
     pub conflicts: Vec<Conflict>,
@@ -61,6 +64,8 @@ pub struct Status {
 #[derive(Serialize, Deserialize)]
 pub enum Action {
     Refresh,
+    Create(Task),
+    Edit(Task),
     Join(Task),
     Leave(String),
     Choose(Conflict, bool),
@@ -72,6 +77,8 @@ pub enum Action {
 struct Binding {
     base: BTreeMap<String, Head>,
     task: Task,
+    #[serde(default)]
+    published: Option<i64>,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Store {
@@ -85,6 +92,7 @@ pub struct Session {
     status: Status,
     device: String,
     dirty: bool,
+    catalog: BTreeMap<String, (i64, Offer)>,
     pending: BTreeMap<(String, String), Option<String>>,
 }
 impl Session {
@@ -127,6 +135,7 @@ impl Session {
             },
             device,
             dirty: false,
+            catalog: BTreeMap::new(),
             pending: Default::default(),
         };
         result.tasks();
@@ -148,7 +157,7 @@ impl Session {
         temp.persist(self.dir.join("state.json"))?;
         Ok(())
     }
-    fn bind(&mut self, mut task: Task) -> Result<()> {
+    fn bind(&mut self, mut task: Task, editing: bool, creating: bool) -> Result<()> {
         ensure!(
             !task.name.trim().is_empty() && !task.include.is_empty(),
             "请输入名称和同步清单"
@@ -175,7 +184,19 @@ impl Session {
         for entry in &task.include {
             disk::valid(entry.strip_suffix('/').unwrap_or(entry))?;
         }
+        if editing {
+            ensure!(
+                self.store
+                    .bindings
+                    .get(&task.name)
+                    .is_some_and(|old| old.task.root == task.root),
+                "任务已改变，请重新打开"
+            );
+        }
         for other in &self.status.tasks {
+            if editing && other.name == task.name {
+                continue;
+            }
             ensure!(
                 task.name != other.name
                     && !task.root.starts_with(&other.root)
@@ -185,17 +206,38 @@ impl Session {
         }
         disk::scan(&task, &mut BTreeSet::new())?;
         let name = task.name.clone();
+        let old = self.store.bindings.remove(&name);
+        let base = old
+            .as_ref()
+            .map(|b| {
+                b.base
+                    .iter()
+                    .filter(|(p, _)| task.accepts(p))
+                    .map(|(p, h)| (p.clone(), h.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let published = if creating {
+            Some(0)
+        } else {
+            old.as_ref().and_then(|b| b.published)
+        };
         self.store.bindings.insert(
             name.clone(),
             Binding {
                 task,
-                base: Default::default(),
+                base,
+                published,
             },
         );
         if let Err(e) = self.save() {
             self.store.bindings.remove(&name);
+            if let Some(b) = old {
+                self.store.bindings.insert(name, b);
+            }
             return Err(e);
         }
+        self.pending.retain(|(n, _), _| *n != name);
         self.tasks();
         Ok(())
     }
@@ -358,19 +400,18 @@ impl Session {
             .error_for_status()?
             .json()
             .await?;
-        self.status.available = heads
-            .iter()
-            .map(|h| h.task.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let mut errors = self.discover(&heads).await;
+        self.status.totals.clear();
         self.status.files.clear();
         let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.status.conflicts)
             .into_iter()
             .map(|c| ((c.task.clone(), c.path.clone()), c))
             .collect();
-        let mut errors = Vec::new();
         for task in self.status.tasks.clone() {
+            if let Err(e) = self.publish(&task, &heads).await {
+                errors.push(format!("{}：{e:#}", task.name));
+                continue;
+            }
             let mut names: BTreeSet<_> = self.store.bindings[&task.name]
                 .base
                 .keys()
@@ -407,6 +448,19 @@ impl Session {
                     errors.push(format!("{path}：{e:#}"));
                 }
             }
+            let mut count = 0;
+            let mut size = 0;
+            for h in self.store.bindings[&task.name]
+                .base
+                .values()
+                .filter(|h| h.hash.is_some())
+            {
+                count += 1;
+                if let Ok(m) = fs::symlink_metadata(task.root.join(&h.path)) {
+                    size += m.len();
+                }
+            }
+            self.status.totals.insert(task.name.clone(), (count, size));
             self.status
                 .files
                 .extend(self.store.bindings[&task.name].base.values().cloned());
@@ -423,7 +477,15 @@ impl Session {
     pub async fn command(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Refresh => {}
-            Action::Join(t) => self.bind(t)?,
+            Action::Create(t) => {
+                ensure!(
+                    !self.status.available.iter().any(|o| o.name == t.name),
+                    "已有同名任务，请从列表加入"
+                );
+                self.bind(t, false, true)?
+            }
+            Action::Edit(t) => self.bind(t, true, false)?,
+            Action::Join(t) => self.bind(t, false, false)?,
             Action::Leave(name) => {
                 if let Some(old) = self.store.bindings.remove(&name)
                     && let Err(e) = self.save()

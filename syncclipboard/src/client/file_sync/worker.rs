@@ -52,24 +52,20 @@ impl Worker {
                             } else {
                                 s.command(action).await
                             }
-                        } else if s.status.tasks.is_empty() {
-                            if tx.borrow().scope != s.status.scope {
-                                tx.send_replace(s.status.clone());
-                            }
-                            delay = 5;
-                            continue;
                         } else {
                             s.cycle(None).await
                         };
                         match result {
                             Ok(()) => {
-                                delay = if s.pending.is_empty() || !s.status.conflicts.is_empty() {
+                                delay = if s.status.tasks.is_empty() {
+                                    30
+                                } else if s.pending.is_empty() || !s.status.conflicts.is_empty() {
                                     3
                                 } else {
                                     1
                                 };
                                 s.status.message = if s.status.tasks.is_empty() {
-                                    "未启用任务".into()
+                                    "已连接".into()
                                 } else if !s.status.conflicts.is_empty() {
                                     format!(
                                         "{} 个文件等待选择，其余文件继续同步",
@@ -78,7 +74,7 @@ impl Worker {
                                 } else if !s.pending.is_empty() {
                                     "正在确认本地改动…".into()
                                 } else {
-                                    format!("已对账 · {}", chrono::Local::now().format("%H:%M:%S"))
+                                    format!("已同步 · {}", chrono::Local::now().format("%H:%M:%S"))
                                 };
                             }
                             Err(e) => {

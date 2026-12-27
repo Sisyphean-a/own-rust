@@ -16,6 +16,7 @@
 
 ## 实现职责
 
+- [文件任务发现](../../../syncclipboard/src/client/file_sync/catalog.rs)通过已有版本接口保存保留条目 `:syncclipboard:selection-v1`，不作为本地文件下发。清单只携带选择项和可选的用户主目录相对位置，不传绝对路径；该条目名称不能通过本地文件路径校验。
 - 桌面端的[配置文件同步](../../../syncclipboard/src/client/file_sync.rs)由 `DesktopController` 独立调度，不依赖剪贴板连接或管理窗口。它与 Rust 服务端共用 `core::file_sync`，在原认证下扩展 `/api/file-sync/`，不改变官方剪贴板契约。[版本库](../../../syncclipboard/src/server/file_sync.rs)使用独立 SQLite 和内容目录，备份或迁移时必须同时保留 `server/data/file_sync.db` 和 `server/file_sync/blobs/`，不套用剪贴板清理策略。
 
 - [`core::profile`](../../../syncclipboard/src/core/profile.rs) 保留统一入口；本地内容校验、持久化路径和传输文件生命周期分别由内部模块负责，多文件组清单与 ZIP 处理归 `group`。

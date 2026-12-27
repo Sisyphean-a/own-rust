@@ -34,6 +34,12 @@ impl GuiApp {
             ] {
                 if ui.add(nav_button(label, self.tab == tab)).clicked() {
                     self.tab = tab;
+                    if tab == Tab::Files && !self.desktop.state.files.scope.is_empty() {
+                        self.desktop.action(DesktopAction::Files(
+                            self.desktop.state.files.scope.clone(),
+                            syncclipboard::client::file_sync::Action::Refresh,
+                        ));
+                    }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

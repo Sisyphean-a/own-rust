@@ -29,7 +29,7 @@ pub(super) fn valid(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -51,7 +51,7 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     Ok(Some(meta))
 }
 
-fn checked(task: &Task, name: &str) -> Result<PathBuf> {
+pub(super) fn checked(task: &Task, name: &str) -> Result<PathBuf> {
     valid(name)?;
     ensure!(task.root.canonicalize()? == task.root, "根目录已变化");
     let mut path = task.root.clone();

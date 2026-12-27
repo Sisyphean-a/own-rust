@@ -16,6 +16,78 @@ async fn app(dir: &std::path::Path) -> axum::Router {
     router(state)
 }
 
+#[tokio::test]
+async fn discover_join_and_narrow_without_deleting_or_expanding_peer_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = ClientConfig::default();
+    config.server.server_address = format!("http://{}", listener.local_addr().unwrap());
+    config.server.user_name = "user".into();
+    config.server.password = "pass".into();
+    let service = app(dir).await;
+    let handle = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let mut a = Session::open(
+        &AppPaths::resolve(Some(dir.join("a"))).unwrap(),
+        &config,
+        true,
+    )
+    .await
+    .unwrap();
+    let mut b = Session::open(
+        &AppPaths::resolve(Some(dir.join("b"))).unwrap(),
+        &config,
+        true,
+    )
+    .await
+    .unwrap();
+    let source = dir.join("source");
+    let target = dir.join("target");
+    fs::create_dir_all(source.join("skills")).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("rules"), "office").unwrap();
+    fs::write(target.join("rules"), "home").unwrap();
+    fs::write(target.join("auth.json"), "secret").unwrap();
+    let mut task = Task {
+        name: "配置".into(),
+        root: source.clone(),
+        include: vec!["skills/".into(), "rules".into()],
+    };
+    a.command(Action::Create(task.clone())).await.unwrap();
+    refresh(&mut a).await;
+    refresh(&mut b).await;
+    let offer = &b.status().available[0];
+    assert_eq!(offer.count, 1);
+    assert_eq!(offer.include, task.include);
+    b.command(Action::Join(Task {
+        name: offer.name.clone(),
+        root: target.clone(),
+        include: offer.include.clone(),
+    }))
+    .await
+    .unwrap();
+    refresh(&mut b).await;
+    let c = b.status().conflicts[0].clone();
+    assert_eq!(fs::read(target.join("rules")).unwrap(), b"home");
+    b.command(Action::Choose(c, false)).await.unwrap();
+    fs::write(source.join("skills/new"), "skill").unwrap();
+    refresh(&mut a).await;
+    refresh(&mut a).await;
+    refresh(&mut b).await;
+    assert_eq!(fs::read(target.join("skills/new")).unwrap(), b"skill");
+    task.include = vec!["rules".into(), "auth.json".into()];
+    a.command(Action::Edit(task)).await.unwrap();
+    refresh(&mut b).await;
+    refresh(&mut b).await;
+    refresh(&mut a).await;
+    assert!(target.join("skills/new").exists());
+    assert!(!source.join("auth.json").exists());
+    b.command(Action::Leave("配置".into())).await.unwrap();
+    refresh(&mut b).await;
+    assert_eq!(b.status().available[0].include, vec!["rules", "auth.json"]);
+    handle.abort();
+}
+
 #[cfg(feature = "gui")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_retries_without_clipboard_or_manual_refresh() {

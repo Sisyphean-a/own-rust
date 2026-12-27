@@ -1,4 +1,27 @@
+mod editor;
 use super::desktop::DesktopSession;
+use crate::theme::{WARNING, primary, section};
+use editor::Editor;
+use std::path::{Path, PathBuf};
+
+fn pick() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("选择要同步的文件夹")
+        .pick_folder()
+}
+fn display(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    name.strip_prefix(r"\\?\").unwrap_or(&name).to_string()
+}
+fn size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / 1048576.)
+    }
+}
 use eframe::egui;
 use syncclipboard::client::{
     desktop::DesktopAction,
@@ -7,9 +30,9 @@ use syncclipboard::client::{
 
 #[derive(Default)]
 pub(super) struct Page {
-    name: String,
-    root: String,
-    include: String,
+    editor: Option<Editor>,
+    leave: Option<String>,
+    error: String,
     dismissed: Vec<Conflict>,
     selected: Option<Conflict>,
     restore: Option<(syncclipboard::core::file_sync::Head, i64)>,
@@ -29,15 +52,50 @@ impl Page {
         s: &syncclipboard::client::file_sync::Status,
         action: &mut Option<Action>,
     ) {
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
+        section().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
                 ui.strong(&t.name);
-                if ui.button("移除绑定").clicked() {
-                    *action = Some(Action::Leave(t.name.clone()));
+                if let Some((count, bytes)) = s.totals.get(&t.name) {
+                    ui.weak(format!("{count} 个文件 · {}", size(*bytes)));
                 }
             });
-            ui.label(t.root.display().to_string());
-            ui.weak(t.include.join(" · "));
+            ui.label(display(&t.root));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("打开目录").clicked() {
+                    let command = if cfg!(windows) {
+                        "explorer"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    if let Err(e) = std::process::Command::new(command)
+                        .arg(display(&t.root))
+                        .spawn()
+                    {
+                        self.error = format!("无法打开目录：{e}");
+                    }
+                }
+                if ui.button("管理文件").clicked() {
+                    self.editor = Some(Editor::edit(t));
+                }
+                if ui.button("停止同步…").clicked() {
+                    self.leave = Some(t.name.clone());
+                }
+            });
+            if self.leave.as_ref() == Some(&t.name) {
+                ui.label("只停止本机同步，保留本机文件和服务器历史。");
+                ui.horizontal(|ui| {
+                    if ui.button("确认停止").clicked() {
+                        *action = Some(Action::Leave(t.name.clone()));
+                        self.leave = None;
+                    }
+                    if ui.button("取消").clicked() {
+                        self.leave = None;
+                    }
+                });
+            }
             for c in s.conflicts.iter().filter(|c| c.task == t.name) {
                 if ui.button(format!("选择冲突版本 · {}", c.path)).clicked() {
                     self.selected = Some(c.clone());
@@ -89,78 +147,68 @@ impl Page {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, desktop: &mut DesktopSession) {
         let s = &desktop.state.files;
         let mut action = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("文件同步");
-                if ui.button("立即对账 / 发现任务").clicked() {
-                    action = Some(Action::Refresh);
+        if let Some(editor) = &mut self.editor {
+            if egui::ScrollArea::vertical()
+                .id_salt("edit-files")
+                .show(ui, |ui| editor.show(ui, s, &mut action))
+                .inner
+            {
+                self.editor = None;
+            }
+        } else {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("文件同步");
+                    if ui
+                        .add_enabled(!s.scope.is_empty(), primary("＋ 添加同步"))
+                        .clicked()
+                        && let Some(root) = pick()
+                    {
+                        self.editor = Some(Editor::create(root));
+                    }
+                    if ui.button("刷新").clicked() {
+                        action = Some(Action::Refresh);
+                    }
+                });
+                ui.weak(&s.message);
+                for e in [&s.action_error, &self.error] {
+                    if !e.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
                 }
-            });
-            ui.label(&s.message);
-            if !s.action_error.is_empty() {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!("上次操作：{}", s.action_error),
-                );
-            }
-            ui.weak("独立于剪贴板开关，随托盘运行。移除绑定只停止本机同步，不删除文件。");
-            if s.scope.is_empty() {
-                return;
-            }
-            for t in &s.tasks {
-                ui.push_id(&t.name, |ui| self.task(ui, t, s, &mut action));
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("创建或加入任务");
-                if ui.button("填入 Pi 示例").clicked() {
-                    self.name = "Pi 配置".into();
-                    self.root = std::env::var_os("USERPROFILE")
-                        .or_else(|| std::env::var_os("HOME"))
-                        .map(|p| {
-                            std::path::PathBuf::from(p)
-                                .join(".pi")
-                                .join("agent")
-                                .display()
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    self.include = "AGENTS.md\nsettings.json\nskills/\nprompts/".into();
+                if s.scope.is_empty() {
+                    return;
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for n in &s.available {
-                    if !s.tasks.iter().any(|t| &t.name == n) && ui.button(n).clicked() {
-                        self.name = n.clone();
+                ui.add_space(12.);
+                ui.strong("本机同步");
+                if s.tasks.is_empty() {
+                    ui.weak("还没有同步文件夹。选择文件夹并勾选文件，或加入其他设备的任务。");
+                }
+                for t in &s.tasks {
+                    ui.push_id(&t.name, |ui| self.task(ui, t, s, &mut action));
+                    ui.add_space(6.);
+                }
+                if !s.available.is_empty() {
+                    ui.add_space(10.);
+                    ui.strong("其他设备的同步");
+                    for offer in &s.available {
+                        section().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&offer.name);
+                                ui.weak(format!("来自 {} · {} 个文件", offer.device, offer.count));
+                                if ui.button("加入同步").clicked() {
+                                    self.editor = Some(Editor::join(offer));
+                                }
+                            });
+                            if let Some(root) = &offer.suggested {
+                                ui.weak(format!("已找到本机目录：{}", display(root)));
+                            }
+                        });
                     }
                 }
             });
-            ui.label("任务名（两台电脑填相同名称）");
-            ui.text_edit_singleline(&mut self.name);
-            ui.label("本机已有目录的绝对路径");
-            ui.add(egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY));
-            ui.label("同步清单 · 每行一个相对路径，目录以 / 结尾并递归包含全部文件");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.include)
-                    .hint_text("AGENTS.md\nsettings.json\nskills/")
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.weak("修改和删除双向传播，历史保存在服务器。单文件 ≤ 4 MiB。");
-            ui.weak("请检查清单和文件内容，勿同步密钥、令牌或会话。只使用可信 HTTPS 服务。");
-            if ui.button("启用双向同步").clicked() {
-                action = Some(Action::Join(Task {
-                    name: self.name.trim().into(),
-                    root: self.root.trim().into(),
-                    include: self
-                        .include
-                        .lines()
-                        .map(|x| x.trim().replace('\\', "/"))
-                        .filter(|x| !x.is_empty())
-                        .collect(),
-                }));
-            }
-        });
+        }
         if let Some(a) = action {
             send(desktop, a);
         }
