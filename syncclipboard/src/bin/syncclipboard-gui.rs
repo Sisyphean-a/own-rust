@@ -20,21 +20,12 @@ mod theme;
 use std::path::PathBuf;
 
 use app::GuiApp;
-use eframe::egui;
+use gpui::{
+    AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use gpui_component::Root;
 use syncclipboard::client::config::{AppPaths, ClientConfig};
-use syncclipboard::client::desktop::icon;
 use syncclipboard::client::history::ClientHistoryStore;
-use theme::{install_fonts, install_theme};
-
-fn window_icon() -> egui::IconData {
-    const SIZE: u32 = 64;
-    egui::IconData {
-        rgba: icon::rgba(SIZE as usize),
-        width: SIZE,
-        height: SIZE,
-    }
-}
-
 #[cfg(windows)]
 #[derive(PartialEq, Eq)]
 enum DesktopMode {
@@ -116,25 +107,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let config = ClientConfig::load(&paths)?;
     let app = GuiApp::new(paths, config, no_proxy)?;
-    eframe::run_native(
-        "SyncClipboard",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1000.0, 640.0])
-                .with_min_inner_size([700.0, 400.0])
-                .with_title("剪贴板同步")
-                .with_icon(window_icon()),
-            centered: true,
-            persist_window: false,
-            ..Default::default()
-        },
-        Box::new(move |cc| {
-            #[cfg(windows)]
-            native_window::configure_native_window(cc);
-            install_fonts(&cc.egui_ctx);
-            install_theme(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )?;
+    Application::new()
+        .with_assets(gpui_component_assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            gpui_component::set_locale("zh-CN");
+            theme::install(cx);
+            cx.on_window_closed(|cx| cx.quit()).detach();
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("剪贴板同步".into()),
+                    ..Default::default()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1040.), px(700.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(700.), px(440.))),
+                ..Default::default()
+            };
+            if let Err(error) = cx.open_window(options, move |window, cx| {
+                #[cfg(windows)]
+                {
+                    native_window::configure_native_window(window, cx);
+                    // 由 GPUI 销毁 HWND，避免系统默认关闭后再次注销拖放和销毁窗口。
+                    window.on_window_should_close(cx, |window, _| {
+                        window.remove_window();
+                        false
+                    });
+                }
+                let view = cx.new(|cx| app.attach(window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            }) {
+                #[cfg(windows)]
+                quick_history::show_error(&format!("无法打开管理窗口：{error:#}"));
+                tracing::error!("无法打开管理窗口：{error:#}");
+                cx.quit();
+            }
+        });
     Ok(())
 }

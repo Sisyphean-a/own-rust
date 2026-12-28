@@ -1,10 +1,29 @@
-use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::mpsc,
 };
-use syncclipboard::client::file_sync::{Offer, SelectionInfo, Status, browse, sensitive};
+
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, div, prelude::*,
+    px, rgb,
+};
+use gpui_component::{
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    spinner::Spinner,
+    v_flex,
+};
+use syncclipboard::client::file_sync::{
+    Action, Offer, SelectionInfo, Status, Task, browse, sensitive,
+};
+
+use super::super::GuiApp;
+use super::{BLUE, display, elem_id, pick, scope_summary, size};
+use crate::theme::{ACCENT, CANVAS, DANGER, LINE, MUTED, PANEL, TEXT, TINT, WARNING, card, muted};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -12,6 +31,7 @@ enum Mode {
     Join,
     Edit,
 }
+
 #[derive(Default)]
 struct Tree {
     children: BTreeMap<String, Vec<String>>,
@@ -20,6 +40,7 @@ struct Tree {
     filter: String,
     only_selected: bool,
 }
+
 impl Tree {
     fn contains(&self, path: &str) -> bool {
         self.selected.contains(path)
@@ -27,6 +48,7 @@ impl Tree {
                 .match_indices('/')
                 .any(|(i, _)| self.selected.contains(&path[..=i]))
     }
+
     fn partial(&self, path: &str) -> bool {
         path.ends_with('/')
             && self
@@ -35,6 +57,7 @@ impl Tree {
                 .next()
                 .is_some_and(|s| s.starts_with(path))
     }
+
     fn toggle(&mut self, path: &str, on: bool) {
         // 取消被整目录覆盖的子项时，只拆开通往该子项的祖先，保留兄弟目录的递归语义。
         if !on {
@@ -51,67 +74,12 @@ impl Tree {
             self.selected.insert(path.into());
         }
     }
-    fn rows(
-        &self,
-        ui: &mut egui::Ui,
-        parent: &str,
-        depth: usize,
-    ) -> Option<(String, Option<bool>)> {
-        let mut change = None;
-        for path in self.children.get(parent)? {
-            let dir = path.ends_with('/');
-            let open = self.expanded.contains(path);
-            let mut selected = self.contains(path);
-            let partial = !selected && self.partial(path);
-            if self.only_selected && !selected && !partial {
-                continue;
-            }
-            if depth == 0
-                && !self.filter.is_empty()
-                && !path.to_lowercase().contains(&self.filter.to_lowercase())
-            {
-                continue;
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(depth as f32 * 20.);
-                if dir {
-                    if ui
-                        .add_sized(
-                            [22., 22.],
-                            egui::Button::new(if open { "−" } else { "+" })
-                                .frame_when_inactive(false),
-                        )
-                        .clicked()
-                    {
-                        change = Some((path.clone(), None));
-                    }
-                } else {
-                    ui.add_space(22.);
-                }
-                let name = egui::RichText::new(&path[parent.len()..]);
-                let name = if dir {
-                    name.color(egui::Color32::from_rgb(138, 192, 250))
-                } else {
-                    name
-                };
-                if ui
-                    .add(egui::Checkbox::new(&mut selected, name).indeterminate(partial))
-                    .changed()
-                {
-                    change = Some((path.clone(), Some(selected)));
-                }
-                if sensitive(path) {
-                    ui.colored_label(WARNING, "可能敏感");
-                } else if dir && selected {
-                    ui.weak("含新增文件");
-                }
-            });
-            if open {
-                change = self.rows(ui, path, depth + 1).or(change);
-            }
-        }
-        change
-    }
+}
+
+pub(super) enum Tick {
+    Close,
+    Action(Action),
+    Render,
 }
 
 pub(super) struct Editor {
@@ -126,7 +94,11 @@ pub(super) struct Editor {
     source: Option<Offer>,
     quick: bool,
     customize: bool,
+    name_input: Option<Entity<InputState>>,
+    filter_input: Option<Entity<InputState>>,
+    subscriptions: Vec<Subscription>,
 }
+
 impl Editor {
     pub(super) fn create(root: PathBuf) -> Self {
         let name = root
@@ -143,6 +115,7 @@ impl Editor {
             },
         )
     }
+
     pub(super) fn join(o: &Offer, root: PathBuf, quick: bool) -> Self {
         let mut editor = Self::new(
             Mode::Join,
@@ -156,15 +129,18 @@ impl Editor {
         editor.quick = quick;
         editor
     }
+
     pub(super) fn custom(o: &Offer, root: PathBuf) -> Self {
         let mut editor = Self::join(o, root, false);
         editor.customize = true;
         editor.load("");
         editor
     }
+
     pub(super) fn edit(t: &Task) -> Self {
         Self::new(Mode::Edit, t.clone())
     }
+
     fn new(mode: Mode, task: Task) -> Self {
         let mut edit = Self {
             mode,
@@ -178,10 +154,14 @@ impl Editor {
             source: None,
             quick: false,
             customize: mode != Mode::Join,
+            name_input: None,
+            filter_input: None,
+            subscriptions: Vec::new(),
         };
         edit.reload();
         edit
     }
+
     fn load(&mut self, prefix: &str) -> bool {
         match browse(&self.task.root, prefix) {
             Ok(mut names) => {
@@ -206,6 +186,7 @@ impl Editor {
             }
         }
     }
+
     fn reload(&mut self) {
         self.tree = Tree {
             selected: self.task.include.iter().cloned().collect(),
@@ -218,6 +199,7 @@ impl Editor {
             self.preview();
         }
     }
+
     fn preview(&mut self) {
         self.info = None;
         self.error.clear();
@@ -230,105 +212,8 @@ impl Editor {
             let _ = tx.send(task.selection_info());
         });
     }
-    fn selection(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            subheading(ui, "同步内容");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.tree.filter)
-                    .hint_text("筛选顶层文件或目录")
-                    .desired_width(165.),
-            );
-            ui.toggle_value(&mut self.tree.only_selected, "仅看已选");
-            if !self.tree.filter.is_empty() && ui.add(quiet_button("清除筛选")).clicked() {
-                self.tree.filter.clear();
-            }
-            if self.tree.filter.is_empty()
-                && !self.tree.only_selected
-                && ui.add(quiet_button("全选当前项")).clicked()
-                && let Some(items) = self.tree.children.get("")
-            {
-                self.tree.selected = items.iter().cloned().collect();
-                self.preview();
-            }
-            if !self.tree.selected.is_empty() && ui.add(quiet_button("清空选择")).clicked() {
-                self.tree.selected.clear();
-                self.preview();
-            }
-            if let Some(source) = &self.source
-                && ui.button("恢复对方选择").clicked()
-            {
-                self.task.include = source.include.clone();
-                self.customize = false;
-                self.reload();
-            }
-        });
-        if !self.customize {
-            return;
-        }
-        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 158.).max(160.);
-        section().inner_margin(9).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().interact_size.y = 23.;
-            ui.spacing_mut().item_spacing = egui::vec2(5., 4.);
-            egui::ScrollArea::both()
-                .id_salt(("tree", &self.tree.filter, self.tree.only_selected))
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some((path, on)) = self.tree.rows(ui, "", 0) {
-                        if let Some(on) = on {
-                            self.tree.toggle(&path, on);
-                            self.preview();
-                        } else if !self.tree.expanded.remove(&path)
-                            && (self.tree.children.contains_key(&path) || self.load(&path))
-                        {
-                            self.tree.expanded.insert(path);
-                        }
-                    }
-                    if self.tree.only_selected && self.tree.selected.is_empty() {
-                        ui.weak("还没有选择内容。关闭「仅看已选」后勾选文件。");
-                    } else if self.tree.children.get("").is_some_and(|v| {
-                        v.iter()
-                            .all(|n| !n.to_lowercase().contains(&self.tree.filter.to_lowercase()))
-                    }) {
-                        ui.weak("没有匹配项");
-                    }
-                });
-        });
-        ui.horizontal_wrapped(|ui| {
-            if self.task.include.is_empty() {
-                ui.weak("勾选文件或目录。选中目录后，新增文件也会同步。");
-            } else if let Some(info) = &self.info {
-                ui.colored_label(SUCCESS, format!("已选 {} 项", self.task.include.len()));
-                ui.weak(format!("本机 {} 个文件 · {}", info.count, size(info.bytes)));
-            } else if self.result.is_some() {
-                ui.spinner();
-            }
-        });
-    }
-    pub(super) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        s: &Status,
-        action: &mut Option<Action>,
-    ) -> bool {
-        if self.submitted {
-            if s.tasks
-                .iter()
-                .any(|t| t.name == self.task.name && t.include == self.task.include)
-            {
-                return true;
-            }
-            if !s.action_error.is_empty() {
-                self.submitted = false;
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在保存并检查两端文件…");
-                });
-                return ui.button("返回任务列表").clicked();
-            }
-        }
+
+    fn poll(&mut self) {
         if let Some(rx) = &self.result {
             match rx.try_recv() {
                 Ok(result) => {
@@ -342,25 +227,107 @@ impl Editor {
                     self.result = None;
                     self.error = "无法完成文件统计".into();
                 }
-                _ => {}
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(source) = &self.source
-            && !s
-                .available
+    }
+
+    pub(super) fn source_changed(&self, s: &Status) -> bool {
+        self.source.as_ref().is_some_and(|source| {
+            !s.available
                 .iter()
                 .any(|o| o.name == source.name && o.include == source.include)
-        {
-            ui.colored_label(WARNING, "其他设备的同步范围已变化，请返回查看最新内容。");
-            return ui.button("返回任务列表").clicked();
+        })
+    }
+
+    pub(super) fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<GuiApp>) {
+        if self.mode == Mode::Create && self.name_input.is_none() {
+            let initial = self.task.name.clone();
+            let input = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder("任务名称");
+                if !initial.is_empty() {
+                    state.set_value(initial, window, cx);
+                }
+                state
+            });
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |app, emitter, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let value = emitter.read(cx).value().to_string();
+                        if let Some(editor) = app.files.editor.as_mut() {
+                            editor.task.name = value;
+                        }
+                        cx.notify();
+                    }
+                },
+            );
+            self.subscriptions.push(subscription);
+            self.name_input = Some(input);
+        }
+        if self.customize && self.filter_input.is_none() {
+            let initial = self.tree.filter.clone();
+            let input = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder("筛选顶层文件或目录");
+                if !initial.is_empty() {
+                    state.set_value(initial, window, cx);
+                }
+                state
+            });
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |app, emitter, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let value = emitter.read(cx).value().to_string();
+                        if let Some(editor) = app.files.editor.as_mut() {
+                            editor.tree.filter = value;
+                        }
+                        cx.notify();
+                    }
+                },
+            );
+            self.subscriptions.push(subscription);
+            self.filter_input = Some(input);
+        }
+    }
+
+    fn sync_filter_input(&self, window: &mut Window, cx: &mut Context<GuiApp>) {
+        if let Some(input) = &self.filter_input {
+            let expected = SharedString::from(self.tree.filter.clone());
+            if input.read(cx).value() != expected {
+                let value = self.tree.filter.clone();
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
+    }
+
+    pub(super) fn preview_pending(&self) -> bool {
+        self.result.is_some()
+    }
+
+    pub(super) fn tick(&mut self, s: &Status) -> Tick {
+        if self.submitted {
+            if s.tasks
+                .iter()
+                .any(|t| t.name == self.task.name && t.include == self.task.include)
+            {
+                return Tick::Close;
+            }
+            if !s.action_error.is_empty() {
+                self.submitted = false;
+            } else {
+                return Tick::Render;
+            }
+        }
+        self.poll();
+        if self.source_changed(s) {
+            return Tick::Render;
         }
         if self.quick {
             if self.result.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在检查本机文件…");
-                });
-                return ui.button("取消").clicked();
+                return Tick::Render;
             }
             self.quick = false;
             if self
@@ -370,105 +337,308 @@ impl Editor {
                 && self.error.is_empty()
                 && !self.task.include.is_empty()
             {
-                *action = Some(Action::Join(self.task.clone()));
                 self.submitted = true;
-                return false;
+                return Tick::Action(Action::Join(self.task.clone()));
             }
         }
-        let mut close = false;
-        ui.horizontal(|ui| {
-            if ui.add(quiet_button("‹  文件同步")).clicked() {
-                close = true;
+        Tick::Render
+    }
+
+    fn close_on_click(
+        cx: &mut Context<GuiApp>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(|app, _, _, cx| {
+            app.files.editor = None;
+            cx.notify();
+        })
+    }
+
+    pub(super) fn render(&self, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+        if self.submitted && s.action_error.is_empty() {
+            return v_flex()
+                .id("files-editor-saving")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(Spinner::new())
+                .child(div().text_color(rgb(TEXT)).child("正在保存并检查两端文件…"))
+                .child(
+                    Button::new("editor-back-saving")
+                        .outline()
+                        .label("返回任务列表")
+                        .on_click(Self::close_on_click(cx)),
+                )
+                .into_any_element();
+        }
+        if self.source_changed(s) {
+            return v_flex()
+                .id("files-editor-mismatch")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .text_color(rgb(WARNING))
+                        .child(Icon::new(IconName::TriangleAlert).size_5())
+                        .child("其他设备的同步范围已变化，请返回查看最新内容。"),
+                )
+                .child(
+                    Button::new("editor-back-mismatch")
+                        .outline()
+                        .label("返回任务列表")
+                        .on_click(Self::close_on_click(cx)),
+                )
+                .into_any_element();
+        }
+        if self.quick && self.result.is_some() {
+            return v_flex()
+                .id("files-editor-checking")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(Spinner::new())
+                .child(div().text_color(rgb(TEXT)).child("正在检查本机文件…"))
+                .child(
+                    Button::new("editor-cancel-checking")
+                        .outline()
+                        .label("取消")
+                        .on_click(Self::close_on_click(cx)),
+                )
+                .into_any_element();
+        }
+        self.render_form(s, cx)
+    }
+
+    fn render_form(&self, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+        let title = match self.mode {
+            Mode::Create => "添加同步",
+            Mode::Join => "加入同步",
+            Mode::Edit => "管理文件",
+        };
+        let mut body = v_flex()
+            .id("files-editor")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_4()
+            .pb_4();
+
+        body = body.child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(
+                    Button::new("editor-back")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .label("文件同步")
+                        .on_click(Self::close_on_click(cx)),
+                )
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(title),
+                ),
+        );
+
+        let name_field = if self.mode == Mode::Create {
+            if let Some(input) = &self.name_input {
+                div()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .max_w(px(360.))
+                    .child(Input::new(input))
+            } else {
+                div().flex_1().child(muted("任务名称"))
             }
-            ui.heading(match self.mode {
-                Mode::Create => "添加同步",
-                Mode::Join => "加入同步",
-                Mode::Edit => "管理文件",
-            });
-        });
-        ui.add_space(10.);
-        section().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label("任务名称");
-                if self.mode == Mode::Create {
-                    ui.text_edit_singleline(&mut self.task.name);
-                } else {
-                    ui.strong(&self.task.name);
-                    if let Some(source) = &self.source {
-                        ui.weak(format!(
-                            "来自 {}   ·   远端 {} 个文件",
-                            source.device, source.count
-                        ));
-                    }
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("本机目录");
-                if self.task.root.as_os_str().is_empty() {
-                    ui.weak("请选择本机文件夹");
-                } else {
-                    ui.label(display(&self.task.root));
-                }
-                if self.mode != Mode::Edit
-                    && ui.button("浏览…").clicked()
-                    && let Some(root) = pick()
-                {
-                    self.task.root = root;
-                    self.reload();
-                }
-            });
-            if self.mode == Mode::Join && !self.customize {
-                ui.separator();
-                subheading(ui, "沿用其他设备的同步范围");
-                scope_summary(ui, &self.task.include);
-                if ui.add(quiet_button("调整本机范围…")).clicked() {
-                    self.customize = true;
-                    self.load("");
-                }
+        } else {
+            let mut info = v_flex().flex_1().min_w_0().gap_1().child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT))
+                    .child(self.task.name.clone()),
+            );
+            if let Some(source) = &self.source {
+                info = info.child(muted(format!(
+                    "来自 {} · 远端 {} 个文件",
+                    source.device, source.count
+                )));
             }
-        });
-        ui.add_space(8.);
+            info
+        };
+        let root_text = if self.task.root.as_os_str().is_empty() {
+            muted("请选择本机文件夹")
+        } else {
+            div()
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .child(display(&self.task.root))
+        };
+        let browse = if self.mode != Mode::Edit {
+            Some(
+                Button::new("editor-browse")
+                    .outline()
+                    .small()
+                    .label("浏览…")
+                    .icon(IconName::FolderOpen)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        if let Some(root) = pick()
+                            && let Some(editor) = app.files.editor.as_mut()
+                        {
+                            editor.task.root = root;
+                            editor.reload();
+                            editor.sync_filter_input(window, cx);
+                            cx.notify();
+                        }
+                    })),
+            )
+        } else {
+            None
+        };
+        let mut card_body = card()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(muted("任务名称").flex_shrink_0().w(px(64.)))
+                    .child(name_field),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(muted("本机目录").flex_shrink_0().w(px(64.)))
+                    .child(root_text.flex_1().min_w(px(140.)))
+                    .when_some(browse, |d, button| d.child(button)),
+            );
+        if self.mode == Mode::Join && !self.customize {
+            card_body = card_body
+                .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child("沿用其他设备的同步范围"),
+                );
+            card_body = card_body.child(scope_summary("editor-scope", &self.task.include));
+            card_body = card_body.child(
+                Button::new("editor-customize")
+                    .outline()
+                    .small()
+                    .label("调整本机范围…")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        if let Some(editor) = app.files.editor.as_mut() {
+                            editor.customize = true;
+                            editor.load("");
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(card_body);
+
         if self.customize {
-            self.selection(ui);
+            body = body.child(self.selection(cx));
         } else if self.result.is_some() {
-            ui.spinner();
+            body = body.child(Spinner::new().small());
         } else if let Some(info) = &self.info {
-            ui.label(format!(
+            body = body.child(div().text_sm().text_color(rgb(MUTED)).child(format!(
                 "本机已有 {} 个文件 · {}，缺少的文件将自动下载。",
                 info.count,
                 size(info.bytes)
-            ));
+            )));
         }
+
         let sensitive = self.info.as_ref().is_some_and(|i| !i.sensitive.is_empty());
         if sensitive && let Some(info) = &self.info {
-            ui.colored_label(
-                WARNING,
-                format!(
-                    "可能包含敏感信息：{} 等 {} 项",
-                    info.sensitive[0],
-                    info.sensitive.len()
-                ),
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(WARNING))
+                    .bg(rgb(0x241f17))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(rgb(WARNING))
+                            .child(Icon::new(IconName::TriangleAlert).small())
+                            .child(format!(
+                                "可能包含敏感信息：{} 等 {} 项",
+                                info.sensitive[0],
+                                info.sensitive.len()
+                            )),
+                    )
+                    .child(
+                        Checkbox::new("editor-warning")
+                            .small()
+                            .label("已检查内容，仍要同步这些项目")
+                            .checked(self.warning_accepted)
+                            .on_click(cx.listener(|app, checked: &bool, _, cx| {
+                                if let Some(editor) = app.files.editor.as_mut() {
+                                    editor.warning_accepted = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    ),
             );
-            ui.checkbox(&mut self.warning_accepted, "已检查内容，仍要同步这些项目");
         }
         let duplicate = self.mode == Mode::Create
             && (s.tasks.iter().any(|t| t.name == self.task.name.trim())
                 || s.available.iter().any(|t| t.name == self.task.name.trim()));
         if duplicate {
-            ui.colored_label(WARNING, "已有同名任务，请更名或返回列表加入。");
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(WARNING))
+                    .child("已有同名任务，请更名或返回列表加入。"),
+            );
         }
         if !self.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &self.error);
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(DANGER))
+                    .child(self.error.clone()),
+            );
         }
         if !s.action_error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &s.action_error);
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(DANGER))
+                    .child(s.action_error.clone()),
+            );
         }
-        if self.mode == Mode::Join {
-            ui.weak("两端的修改和删除会同步。首次内容不同，会先显示差异。");
+        body = body.child(muted(if self.mode == Mode::Join {
+            "两端的修改和删除会同步。首次内容不同，会先显示差异。"
         } else {
-            ui.weak("修改和删除会双向同步。取消勾选只停止同步，不删除文件。");
-        }
+            "修改和删除会双向同步。取消勾选只停止同步，不删除文件。"
+        }));
+
         let ready = !self.submitted
             && !duplicate
             && self.info.is_some()
@@ -476,34 +646,341 @@ impl Editor {
             && (!sensitive || self.warning_accepted)
             && !self.task.name.trim().is_empty()
             && !self.task.include.is_empty();
-        ui.horizontal(|ui| {
-            let label = match self.mode {
-                Mode::Create => "开始同步",
-                Mode::Join => "加入同步",
-                Mode::Edit => "保存范围",
-            };
-            if ui.add_enabled(ready, primary(label)).clicked() {
-                if self.mode == Mode::Create {
-                    self.task.name = self.task.name.trim().into();
-                }
-                let t = self.task.clone();
-                *action = Some(match self.mode {
-                    Mode::Create => Action::Create(t),
-                    Mode::Join => Action::Join(t),
-                    Mode::Edit => Action::Edit(t),
-                });
-                self.submitted = true;
-            }
-            if ui.button("取消").clicked() {
-                close = true;
-            }
-        });
-        close
+        let label = match self.mode {
+            Mode::Create => "开始同步",
+            Mode::Join => "加入同步",
+            Mode::Edit => "保存范围",
+        };
+        body = body.child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pt_1()
+                .child(
+                    Button::new("editor-submit")
+                        .primary()
+                        .label(label)
+                        .disabled(!ready)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            let action = {
+                                let Some(editor) = app.files.editor.as_mut() else {
+                                    return;
+                                };
+                                if editor.mode == Mode::Create {
+                                    editor.task.name = editor.task.name.trim().to_string();
+                                    let trimmed = editor.task.name.clone();
+                                    if let Some(input) = &editor.name_input {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(trimmed, window, cx);
+                                        });
+                                    }
+                                }
+                                let task = editor.task.clone();
+                                editor.submitted = true;
+                                match editor.mode {
+                                    Mode::Create => Action::Create(task),
+                                    Mode::Join => Action::Join(task),
+                                    Mode::Edit => Action::Edit(task),
+                                }
+                            };
+                            app.files_send(action);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("editor-cancel")
+                        .outline()
+                        .label("取消")
+                        .on_click(Self::close_on_click(cx)),
+                ),
+        );
+        body.into_any_element()
+    }
+
+    fn selection(&self, cx: &mut Context<GuiApp>) -> AnyElement {
+        let mut bar = h_flex().flex_wrap().items_center().gap_2().child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child("同步内容"),
+        );
+        if let Some(input) = &self.filter_input {
+            bar = bar.child(div().w(px(195.)).child(Input::new(input).small()));
+        } else {
+            bar = bar.child(muted("筛选顶层文件或目录"));
+        }
+        bar = bar.child(
+            Checkbox::new("tree-only-selected")
+                .small()
+                .label("仅看已选")
+                .checked(self.tree.only_selected)
+                .on_click(cx.listener(|app, checked: &bool, _, cx| {
+                    if let Some(editor) = app.files.editor.as_mut() {
+                        editor.tree.only_selected = *checked;
+                    }
+                    cx.notify();
+                })),
+        );
+        if !self.tree.filter.is_empty() {
+            bar = bar.child(
+                Button::new("tree-clear-filter")
+                    .ghost()
+                    .small()
+                    .label("清除筛选")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        if let Some(editor) = app.files.editor.as_mut() {
+                            editor.tree.filter.clear();
+                            editor.sync_filter_input(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.tree.filter.is_empty() && !self.tree.only_selected {
+            bar = bar.child(
+                Button::new("tree-select-all")
+                    .ghost()
+                    .small()
+                    .label("全选当前项")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        if let Some(editor) = app.files.editor.as_mut()
+                            && let Some(items) = editor.tree.children.get("").cloned()
+                        {
+                            editor.tree.selected = items.into_iter().collect();
+                            editor.preview();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if !self.tree.selected.is_empty() {
+            bar = bar.child(
+                Button::new("tree-clear-selection")
+                    .ghost()
+                    .small()
+                    .label("清空选择")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        if let Some(editor) = app.files.editor.as_mut() {
+                            editor.tree.selected.clear();
+                            editor.preview();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.source.is_some() {
+            bar = bar.child(
+                Button::new("tree-restore-source")
+                    .outline()
+                    .small()
+                    .label("恢复对方选择")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        if let Some(editor) = app.files.editor.as_mut() {
+                            if let Some(include) = editor.source.as_ref().map(|s| s.include.clone())
+                            {
+                                editor.task.include = include;
+                            }
+                            editor.customize = false;
+                            editor.reload();
+                            editor.sync_filter_input(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut lines = v_flex()
+            .w_full()
+            .gap_1()
+            .children(tree_rows(&self.tree, "", 0, cx));
+        if self.tree.only_selected && self.tree.selected.is_empty() {
+            lines = lines.child(muted("还没有选择内容。关闭「仅看已选」后勾选文件。").py_2());
+        } else if self.tree.children.get("").is_some_and(|v| {
+            v.iter()
+                .all(|n| !n.to_lowercase().contains(&self.tree.filter.to_lowercase()))
+        }) {
+            lines = lines.child(muted("没有匹配项").py_2());
+        }
+        let panel = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .id("tree-scroll")
+                    .w_full()
+                    .h(px(300.))
+                    .overflow_scroll()
+                    .child(lines),
+            );
+        let mut summary = h_flex().flex_wrap().items_center().gap_2().min_h(px(22.));
+        if self.task.include.is_empty() {
+            summary = summary.child(muted("勾选文件或目录。选中目录后，新增文件也会同步。"));
+        } else if let Some(info) = &self.info {
+            summary = summary.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(ACCENT))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("已选 {} 项", self.task.include.len())),
+            );
+            summary = summary.child(muted(format!(
+                "本机 {} 个文件 · {}",
+                info.count,
+                size(info.bytes)
+            )));
+        } else if self.result.is_some() {
+            summary = summary.child(Spinner::new().small());
+        }
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(bar)
+            .child(panel)
+            .child(summary)
+            .into_any_element()
     }
 }
+
+fn tree_rows(tree: &Tree, parent: &str, depth: usize, cx: &mut Context<GuiApp>) -> Vec<AnyElement> {
+    let mut rows = Vec::new();
+    let Some(children) = tree.children.get(parent) else {
+        return rows;
+    };
+    for path in children {
+        let dir = path.ends_with('/');
+        let open = tree.expanded.contains(path);
+        let selected = tree.contains(path);
+        let partial = !selected && tree.partial(path);
+        if tree.only_selected && !selected && !partial {
+            continue;
+        }
+        if depth == 0
+            && !tree.filter.is_empty()
+            && !path.to_lowercase().contains(&tree.filter.to_lowercase())
+        {
+            continue;
+        }
+        let mut row = h_flex()
+            .id(elem_id(format!("tree-row:{path}")))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .rounded(px(5.))
+            .pl(px(8. + depth as f32 * 20.))
+            .pr_2()
+            .py_1();
+        if dir {
+            let toggle_path = path.clone();
+            row = row.child(
+                Button::new(elem_id(format!("tree-toggle:{path}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .tooltip(if open { "折叠目录" } else { "展开目录" })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(editor) = app.files.editor.as_mut()
+                            && !editor.tree.expanded.remove(&toggle_path)
+                            && (editor.tree.children.contains_key(&toggle_path)
+                                || editor.load(&toggle_path))
+                        {
+                            editor.tree.expanded.insert(toggle_path.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        } else {
+            row = row.child(div().size(px(20.)).flex_shrink_0());
+        }
+        let mark = if selected {
+            "✓"
+        } else if partial {
+            "–"
+        } else {
+            ""
+        };
+        let mark_color = if selected { 0x092c28 } else { ACCENT };
+        let check_path = path.clone();
+        let next_on = !selected;
+        row = row.child(
+            div()
+                .id(elem_id(format!("tree-check:{path}")))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(if selected || partial { ACCENT } else { LINE }))
+                .bg(rgb(if selected {
+                    ACCENT
+                } else if partial {
+                    TINT
+                } else {
+                    CANVAS
+                }))
+                .text_color(rgb(mark_color))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(ACCENT)))
+                .child(mark)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(editor) = app.files.editor.as_mut() {
+                        editor.tree.toggle(&check_path, next_on);
+                        editor.preview();
+                    }
+                    cx.notify();
+                })),
+        );
+        let label = path[parent.len()..].to_owned();
+        let label_path = path.clone();
+        row = row.child(
+            div()
+                .id(elem_id(format!("tree-label:{path}")))
+                .cursor_pointer()
+                .text_sm()
+                .when(dir, |d| d.text_color(rgb(BLUE)))
+                .when(!dir, |d| d.text_color(rgb(TEXT)))
+                .child(label)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(editor) = app.files.editor.as_mut() {
+                        editor.tree.toggle(&label_path, next_on);
+                        editor.preview();
+                    }
+                    cx.notify();
+                })),
+        );
+        if sensitive(path) {
+            row = row.child(div().text_xs().text_color(rgb(WARNING)).child("可能敏感"));
+        } else if dir && selected {
+            row = row.child(div().text_xs().text_color(rgb(MUTED)).child("含新增文件"));
+        }
+        rows.push(row.into_any_element());
+        if open {
+            rows.extend(tree_rows(tree, path, depth + 1, cx));
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn quick_join_uses_remote_scope_even_in_an_empty_folder() {
         let tmp = tempfile::tempdir().unwrap();
@@ -523,11 +1000,10 @@ mod tests {
             let mut editor = Editor::join(offer, root.clone(), true);
             let result = editor.result.take().unwrap().recv().unwrap().unwrap();
             editor.info = Some(result);
-            let mut action = None;
-            egui::__run_test_ui(|ui| {
-                editor.show(ui, status, &mut action);
-            });
-            action
+            match editor.tick(status) {
+                Tick::Action(action) => Some(action),
+                _ => None,
+            }
         };
         let Some(Action::Join(task)) = drive(&offer, &status) else {
             panic!("本机为空不应要求重复选择")

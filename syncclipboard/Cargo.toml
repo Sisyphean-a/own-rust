@@ -28,7 +28,7 @@ required-features = ["gui"]
 [features]
 default = ["server"]
 server = ["dep:axum", "dep:axum-server", "dep:mime_guess", "dep:serde_urlencoded"]
-gui = ["dep:rfd", "dep:eframe", "dep:embed-resource", "dep:png", "dep:raw-window-handle", "dep:tray-icon", "dep:webp", "rusqlite/blob"]
+gui = ["dep:rfd", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:embed-resource", "dep:png", "dep:raw-window-handle", "dep:tray-icon", "dep:webp", "rusqlite/blob"]
 
 [dependencies]
 anyhow = "1"
@@ -40,7 +40,9 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 rfd = { version = "0.17", optional = true }
-eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+gpui = { version = "0.2.2", optional = true }
+gpui-component = { version = "0.5.1", optional = true }
+gpui-component-assets = { version = "0.5.1", optional = true }
 tray-icon = { version = "0.28", optional = true }
 futures-util = "0.3"
 hex = "0.4"

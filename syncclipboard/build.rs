@@ -7,7 +7,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gui")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=src/client/desktop/icon.rs");
-        println!("cargo:rerun-if-changed=windows-gui.manifest");
         embed_gui_resources()?;
     }
     Ok(())
@@ -49,14 +48,8 @@ fn embed_gui_resources() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(out_dir.join("syncclipboard.ico"), ico)?;
 
     let rc = out_dir.join("syncclipboard.rc");
-    fs::write(
-        out_dir.join("syncclipboard.manifest"),
-        include_str!("windows-gui.manifest"),
-    )?;
-    fs::write(
-        &rc,
-        "1 ICON \"syncclipboard.ico\"\n1 24 \"syncclipboard.manifest\"\n",
-    )?;
+    // GPUI 已嵌入逐屏 DPI 与 Common Controls v6 清单，此处只添加应用图标。
+    fs::write(&rc, "1 ICON \"syncclipboard.ico\"\n")?;
     embed_resource::compile_for(
         &rc,
         ["syncclipboard-gui"],

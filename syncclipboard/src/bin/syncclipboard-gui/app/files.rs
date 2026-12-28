@@ -1,18 +1,42 @@
 mod editor;
-use super::desktop::DesktopSession;
-use crate::theme::{MUTED, SUCCESS, WARNING, primary, quiet_button, section, subheading};
-use editor::Editor;
+
 use std::path::{Path, PathBuf};
+
+use gpui::{
+    AnyElement, Context, ElementId, FontWeight, SharedString, Window, div, prelude::*, px,
+    relative, rgb, rgba,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex, v_flex,
+};
+use syncclipboard::client::{
+    desktop::DesktopAction,
+    file_sync::{Action, Conflict, Offer, Status, Task},
+};
+use syncclipboard::core::file_sync::Head;
+
+use super::super::theme::{
+    ACCENT, CANVAS, DANGER, LINE, MUTED, TEXT, TINT, WARNING, card, heading, muted,
+};
+use super::GuiApp;
+use editor::{Editor, Tick};
+
+pub(super) const BLUE: u32 = 0x8ab4f8;
+pub(super) const BLUE_TINT: u32 = 0x1b2c44;
 
 fn pick() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("选择要同步的文件夹")
         .pick_folder()
 }
+
 fn display(path: &Path) -> String {
     let name = path.to_string_lossy();
     name.strip_prefix(r"\\?\").unwrap_or(&name).to_string()
 }
+
 fn size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -22,11 +46,67 @@ fn size(bytes: u64) -> String {
         format!("{:.1} MiB", bytes as f64 / 1048576.)
     }
 }
-use eframe::egui;
-use syncclipboard::client::{
-    desktop::DesktopAction,
-    file_sync::{Action, Conflict, Offer, Task},
-};
+
+fn elem_id(name: String) -> ElementId {
+    ElementId::Name(SharedString::from(name))
+}
+
+fn scope_summary(id: impl Into<ElementId>, paths: &[String]) -> AnyElement {
+    let mut row = h_flex().flex_wrap().gap_1p5();
+    for path in paths {
+        let folder = path.ends_with('/');
+        let color = if folder { BLUE } else { TEXT };
+        let bg = if folder { BLUE_TINT } else { 0x242d38 };
+        row = row.child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(5.))
+                .bg(rgb(bg))
+                .text_color(rgb(color))
+                .text_xs()
+                .child(path.clone()),
+        );
+    }
+    div()
+        .id(id)
+        .w_full()
+        .max_h(px(110.))
+        .overflow_y_scroll()
+        .child(row)
+        .into_any_element()
+}
+
+fn card_title(icon: IconName, name: &str, detail: String) -> gpui::Div {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .child(
+            h_flex()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(34.))
+                .rounded_lg()
+                .bg(rgb(BLUE_TINT))
+                .text_color(rgb(BLUE))
+                .child(Icon::new(icon).size_5()),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(name.to_owned()),
+                )
+                .child(muted(detail).w_full()),
+        )
+}
 
 #[derive(Default)]
 pub(super) struct Page {
@@ -35,380 +115,757 @@ pub(super) struct Page {
     error: String,
     dismissed: Vec<Conflict>,
     selected: Option<Conflict>,
-    restore: Option<(syncclipboard::core::file_sync::Head, i64)>,
+    restore: Option<(Head, i64)>,
     scope: String,
+    files_open: std::collections::BTreeSet<String>,
 }
-fn send(desktop: &mut DesktopSession, action: Action) {
+
+fn send(desktop: &mut super::desktop::DesktopSession, action: Action) {
     desktop.action(DesktopAction::Files(
         desktop.state.files.scope.clone(),
         action,
     ));
 }
-fn scope_summary(ui: &mut egui::Ui, paths: &[String]) {
-    egui::ScrollArea::vertical()
-        .id_salt("selection")
-        .max_height(110.)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
-                for path in paths {
-                    let folder = path.ends_with('/');
-                    let color = if folder {
-                        egui::Color32::from_rgb(125, 185, 255)
-                    } else {
-                        crate::theme::TEXT
-                    };
-                    egui::Frame::new()
-                        .fill(color.gamma_multiply(0.12))
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .corner_radius(5)
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(path).color(color).size(13.));
-                        });
-                }
-            });
-        });
-}
-fn title(ui: &mut egui::Ui, name: &str, detail: String) {
-    ui.horizontal_wrapped(|ui| {
-        let (icon, _) = ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::hover());
-        let painter = ui.painter();
-        let blue = egui::Color32::from_rgb(113, 175, 255);
-        painter.rect_filled(icon, 8., blue.gamma_multiply(0.14));
-        let origin = icon.min + egui::vec2(6., 8.);
-        painter.rect_filled(
-            egui::Rect::from_min_size(origin, egui::vec2(9., 7.)),
-            2.,
-            blue,
-        );
-        painter.rect_filled(
-            egui::Rect::from_min_size(origin + egui::vec2(0., 3.), egui::vec2(20., 13.)),
-            2.,
-            blue,
-        );
-        ui.label(egui::RichText::new(name).size(18.).strong());
-        ui.colored_label(MUTED, detail);
-    });
-}
+
 impl Page {
-    fn offer(&mut self, ui: &mut egui::Ui, o: &Offer) {
-        section().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            title(
-                ui,
+    fn offer(&self, ix: usize, o: &Offer, cx: &mut Context<GuiApp>) -> AnyElement {
+        let mut actions = h_flex().flex_wrap().items_center().gap_2();
+        if let Some(root) = &o.suggested {
+            let offer = o.clone();
+            let root = root.clone();
+            actions = actions.child(
+                Button::new(("offer-join", ix))
+                    .outline()
+                    .label("加入同步")
+                    .icon(IconName::Check)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.files.editor = Some(Editor::join(&offer, root.clone(), true));
+                        cx.notify();
+                    })),
+            );
+        }
+        let offer = o.clone();
+        actions = actions.child(
+            Button::new(("offer-choose", ix))
+                .outline()
+                .label(if o.suggested.is_none() {
+                    "选择本机目录…"
+                } else {
+                    "更换目录…"
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(root) = pick() {
+                        app.files.editor = Some(Editor::join(&offer, root, false));
+                        cx.notify();
+                    }
+                })),
+        );
+        if let Some(root) = &o.suggested {
+            let offer = o.clone();
+            let root = root.clone();
+            actions = actions.child(
+                Button::new(("offer-custom", ix))
+                    .ghost()
+                    .label("调整范围")
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.files.editor = Some(Editor::custom(&offer, root.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        let suggested = o.suggested.as_ref().map(|root| {
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(ACCENT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("已匹配本机目录"),
+                )
+                .child(div().text_sm().text_color(rgb(TEXT)).child(display(root)))
+        });
+        card()
+            .gap_2()
+            .child(card_title(
+                IconName::Folder,
                 &o.name,
                 format!(
-                    "来自 {}   ·   {} 个同步项   ·   远端 {} 个文件",
+                    "来自 {} · {} 个同步项 · 远端 {} 个文件",
                     o.device,
                     o.include.len(),
                     o.count
                 ),
-            );
-            ui.add_space(4.);
-            scope_summary(ui, &o.include);
-            ui.add_space(6.);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(root) = &o.suggested {
-                    ui.colored_label(SUCCESS, "已匹配本机目录");
-                    ui.label(display(root));
-                } else {
-                    ui.weak("只需选择本机存放位置，无需重新勾选。");
-                }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if let Some(root) = &o.suggested
-                    && ui.add(primary("加入同步")).clicked()
-                {
-                    self.editor = Some(Editor::join(o, root.clone(), true));
-                }
-                let choose = if o.suggested.is_none() {
-                    primary("选择本机目录…")
-                } else {
-                    quiet_button("更换目录…")
-                };
-                if ui.add(choose).clicked()
-                    && let Some(root) = pick()
-                {
-                    self.editor = Some(Editor::join(o, root, false));
-                }
-                if o.suggested.is_some()
-                    && ui.add(quiet_button("调整范围")).clicked()
-                    && let Some(root) = &o.suggested
-                {
-                    self.editor = Some(Editor::custom(o, root.clone()));
-                }
-                ui.weak("目录包含新增文件，修改和删除双向同步。首次内容不同会先询问。");
-            });
-        });
-    }
-    fn task(
-        &mut self,
-        ui: &mut egui::Ui,
-        t: &Task,
-        s: &syncclipboard::client::file_sync::Status,
-        action: &mut Option<Action>,
-    ) {
-        section().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            title(
-                ui,
-                &t.name,
-                s.totals
-                    .get(&t.name)
-                    .map(|(count, bytes)| format!("{count} 个文件   ·   {}", size(*bytes)))
-                    .unwrap_or_default(),
-            );
-            ui.label(display(&t.root));
-            scope_summary(ui, &t.include);
-            ui.add_space(4.);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("打开目录").clicked() {
-                    let command = if cfg!(windows) {
-                        "explorer"
-                    } else if cfg!(target_os = "macos") {
-                        "open"
-                    } else {
-                        "xdg-open"
-                    };
-                    if let Err(e) = std::process::Command::new(command)
-                        .arg(display(&t.root))
-                        .spawn()
-                    {
-                        self.error = format!("无法打开目录：{e}");
-                    }
-                }
-                if ui.button("管理文件").clicked() {
-                    self.editor = Some(Editor::edit(t));
-                }
-                if ui.add(quiet_button("停止同步…")).clicked() {
-                    self.leave = Some(t.name.clone());
-                }
-            });
-            if self.leave.as_ref() == Some(&t.name) {
-                ui.label("只停止本机同步，保留本机文件和服务器历史。");
-                ui.horizontal(|ui| {
-                    if ui.button("确认停止").clicked() {
-                        *action = Some(Action::Leave(t.name.clone()));
-                        self.leave = None;
-                    }
-                    if ui.button("取消").clicked() {
-                        self.leave = None;
-                    }
-                });
-            }
-            for c in s.conflicts.iter().filter(|c| c.task == t.name) {
-                if ui.button(format!("选择冲突版本 · {}", c.path)).clicked() {
-                    self.selected = Some(c.clone());
-                }
-            }
-            ui.collapsing("文件和历史版本", |ui| {
-                for h in s.files.iter().filter(|h| h.task == t.name) {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("历史").clicked() {
-                            *action = Some(Action::History(t.name.clone(), h.path.clone()));
-                        }
-                        ui.label(format!(
-                            "{}  ·  v{}  {}",
-                            h.path,
-                            h.version,
-                            if h.hash.is_none() { "已删除" } else { "" }
-                        ));
-                    });
-                    for old in s
-                        .history
-                        .iter()
-                        .filter(|old| old.task == t.name && old.path == h.path)
-                    {
-                        ui.horizontal(|ui| {
-                            let date = chrono::DateTime::from_timestamp(old.time, 0)
-                                .map(|d| {
-                                    d.with_timezone(&chrono::Local)
-                                        .format("%Y-%m-%d %H:%M:%S")
-                                        .to_string()
-                                })
-                                .unwrap_or_default();
-                            ui.label(format!(
-                                "v{} · {} · {} {}",
-                                old.version,
-                                date,
-                                old.device,
-                                if old.hash.is_none() { "删除" } else { "" }
-                            ));
-                            if old.version < h.version && ui.small_button("恢复…").clicked() {
-                                self.restore = Some((old.clone(), h.version));
-                            }
-                        });
-                    }
-                }
-            });
-        });
+            ))
+            .child(scope_summary(("offer-scope", ix), &o.include))
+            .children(suggested)
+            .child(actions.child(muted("修改和删除双向同步，首次冲突会先询问。")))
+            .into_any_element()
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, desktop: &mut DesktopSession) {
-        let s = &desktop.state.files;
-        let mut action = None;
-        if let Some(editor) = &mut self.editor {
-            if egui::ScrollArea::vertical()
-                .id_salt("edit-files")
-                .show(ui, |ui| editor.show(ui, s, &mut action))
-                .inner
-            {
-                self.editor = None;
-            }
-        } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading("文件同步");
-                    if ui
-                        .add_enabled(!s.scope.is_empty(), primary("＋ 添加同步"))
-                        .clicked()
-                        && let Some(root) = pick()
-                    {
-                        self.editor = Some(Editor::create(root));
-                    }
-                    if ui.add(quiet_button("刷新")).clicked() {
-                        action = Some(Action::Refresh);
-                    }
-                });
-                if !s.message.is_empty() {
-                    ui.colored_label(MUTED, &s.message);
-                }
-                for e in [&s.action_error, &self.error] {
-                    if !e.is_empty() {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
-                }
-                if s.scope.is_empty() {
-                    return;
-                }
-                if !s.available.is_empty() {
-                    ui.add_space(12.);
-                    subheading(ui, "其他设备的同步");
-                    for o in &s.available {
-                        ui.push_id(("offer", &o.name), |ui| self.offer(ui, o));
-                        ui.add_space(6.);
-                    }
-                }
-                if !s.tasks.is_empty() {
-                    ui.add_space(12.);
-                    subheading(ui, "本机同步");
-                    for t in &s.tasks {
-                        ui.push_id(&t.name, |ui| self.task(ui, t, s, &mut action));
-                        ui.add_space(6.);
-                    }
-                } else if s.available.is_empty() {
-                    ui.add_space(20.);
-                    section().show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(20.);
-                            ui.heading("选择一个文件夹，开始同步");
-                            ui.weak("只在第一台电脑勾选文件，其他设备会在这里自动发现任务。");
-                            ui.add_space(10.);
-                            if ui.add(primary("选择文件夹…")).clicked()
-                                && let Some(root) = pick()
-                            {
-                                self.editor = Some(Editor::create(root));
-                            }
-                            ui.add_space(20.);
-                        });
-                    });
-                }
-            });
+    fn task(&self, ix: usize, t: &Task, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+        let detail = s
+            .totals
+            .get(&t.name)
+            .map(|(count, bytes)| format!("{count} 个文件 · {}", size(*bytes)))
+            .unwrap_or_default();
+        let name = t.name.clone();
+        let root_display = display(&t.root);
+        let root_for_open = root_display.clone();
+        let mut buttons = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new(("files-open-dir", ix))
+                    .outline()
+                    .label("打开目录")
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let command = if cfg!(windows) {
+                            "explorer"
+                        } else if cfg!(target_os = "macos") {
+                            "open"
+                        } else {
+                            "xdg-open"
+                        };
+                        if let Err(e) = std::process::Command::new(command)
+                            .arg(&root_for_open)
+                            .spawn()
+                        {
+                            app.files.error = format!("无法打开目录：{e}");
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(("files-manage", ix))
+                    .outline()
+                    .label("管理文件")
+                    .on_click(cx.listener({
+                        let task = t.clone();
+                        move |app, _, _, cx| {
+                            app.files.editor = Some(Editor::edit(&task));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new(("files-leave", ix))
+                    .ghost()
+                    .label("停止同步…")
+                    .on_click(cx.listener({
+                        let name = name.clone();
+                        move |app, _, _, cx| {
+                            app.files.leave = Some(name.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        if self.leave.as_ref() == Some(&t.name) {
+            let name = t.name.clone();
+            buttons = buttons.child(
+                Button::new(("files-leave-confirm", ix))
+                    .danger()
+                    .label("确认停止")
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.files.leave = None;
+                        app.files_send(Action::Leave(name.clone()));
+                        cx.notify();
+                    })),
+            );
+            buttons = buttons.child(
+                Button::new(("files-leave-cancel", ix))
+                    .outline()
+                    .label("取消")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.files.leave = None;
+                        cx.notify();
+                    })),
+            );
         }
-        if let Some(a) = action {
-            send(desktop, a);
+
+        let mut root = card().child(card_title(IconName::Folder, &t.name, detail));
+        root = root.child(div().text_sm().text_color(rgb(MUTED)).child(root_display));
+        root = root.child(scope_summary(("task-scope", ix), &t.include));
+        root = root.child(buttons);
+        if self.leave.as_ref() == Some(&t.name) {
+            root = root.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(WARNING))
+                    .child("只停止本机同步，保留本机文件和服务器历史。"),
+            );
+        }
+        let conflicts: Vec<(usize, &Conflict)> = s
+            .conflicts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.task == t.name)
+            .collect();
+        if !conflicts.is_empty() {
+            root = root.child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(rgb(WARNING))
+                            .child(Icon::new(IconName::TriangleAlert).small())
+                            .child(div().text_sm().child(format!("{} 项冲突", conflicts.len()))),
+                    )
+                    .children(conflicts.into_iter().map(|(ci, c)| {
+                        let conflict = c.clone();
+                        Button::new(("files-conflict", ci))
+                            .outline()
+                            .small()
+                            .label(format!("选择冲突版本 · {}", c.path))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.files.selected = Some(conflict.clone());
+                                cx.notify();
+                            }))
+                    })),
+            );
+        }
+
+        let open = self.files_open.contains(&t.name);
+        root = root.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new(("files-history-toggle", ix))
+                        .ghost()
+                        .small()
+                        .icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label("文件和历史版本")
+                        .on_click(cx.listener({
+                            let name = t.name.clone();
+                            let open = !open;
+                            move |app, _, _, cx| {
+                                if open {
+                                    app.files.files_open.insert(name.clone());
+                                } else {
+                                    app.files.files_open.remove(&name);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(open, |d| {
+                    d.child(
+                        muted(format!(
+                            "{} 个文件版本 · {} 条历史",
+                            s.files.iter().filter(|h| h.task == t.name).count(),
+                            s.history.iter().filter(|h| h.task == t.name).count()
+                        ))
+                        .flex_1(),
+                    )
+                }),
+        );
+        if open {
+            let mut versions = v_flex()
+                .w_full()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(0x151b22))
+                .overflow_hidden();
+            let mut any = false;
+            for (hi, h) in s.files.iter().enumerate().filter(|(_, h)| h.task == t.name) {
+                any = true;
+                let task_name = t.name.clone();
+                let path = h.path.clone();
+                versions = versions.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            Button::new(("files-history", hi))
+                                .xsmall()
+                                .outline()
+                                .label("历史")
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.files_send(Action::History(
+                                        task_name.clone(),
+                                        path.clone(),
+                                    ));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(rgb(TEXT))
+                                .truncate()
+                                .child(format!(
+                                    "{} · v{} {}",
+                                    h.path,
+                                    h.version,
+                                    if h.hash.is_none() { "已删除" } else { "" }
+                                )),
+                        ),
+                );
+                for (oi, old) in s
+                    .history
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, old)| old.task == t.name && old.path == h.path)
+                {
+                    let date = chrono::DateTime::from_timestamp(old.time, 0)
+                        .map(|d| {
+                            d.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    let head = old.clone();
+                    let restore_to = h.version;
+                    let deleted = if old.hash.is_none() { "删除" } else { "" };
+                    versions = versions.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .pl(px(32.))
+                            .pr_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .truncate()
+                                    .child(format!(
+                                        "v{} · {} · {} {}",
+                                        old.version, date, old.device, deleted
+                                    )),
+                            )
+                            .when(old.version < h.version, |d| {
+                                d.child(
+                                    Button::new(("files-restore", oi))
+                                        .xsmall()
+                                        .outline()
+                                        .label("恢复…")
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.files.restore = Some((head.clone(), restore_to));
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+                }
+            }
+            if !any {
+                versions = versions.child(muted("暂无文件历史版本").p_3());
+            }
+            root = root.child(versions);
+        }
+        root.into_any_element()
+    }
+
+    fn list(&self, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+        let scope_empty = s.scope.is_empty();
+        let toolbar = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("files-add")
+                    .primary()
+                    .label("添加同步")
+                    .icon(IconName::Plus)
+                    .disabled(scope_empty)
+                    .when(scope_empty, |b| b.tooltip("请先连接支持文件同步的远端"))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        if let Some(root) = pick() {
+                            app.files.editor = Some(Editor::create(root));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("files-refresh")
+                    .ml_2()
+                    .outline()
+                    .label("刷新")
+                    .icon(IconName::Replace)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.files_send(Action::Refresh);
+                        cx.notify();
+                    })),
+            )
+            .when(!s.scope.is_empty(), |d| {
+                d.child(
+                    muted(format!(
+                        "{} 个本机任务 · {} 个远端可加入",
+                        s.tasks.len(),
+                        s.available.len()
+                    ))
+                    .ml_auto(),
+                )
+            });
+        let mut root = v_flex()
+            .id("files-list")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_3()
+            .pb_3();
+        if !s.message.is_empty() {
+            root = root.child(muted(s.message.clone()));
+        }
+        for e in [&s.action_error, &self.error] {
+            if !e.is_empty() {
+                root = root.child(div().text_sm().text_color(rgb(DANGER)).child(e.clone()));
+            }
+        }
+        let layout = v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(toolbar.flex_shrink_0());
+        if scope_empty {
+            if s.message.is_empty() && s.action_error.is_empty() {
+                root = root.child(muted("未连接同步服务，请先在同步概览中启动同步。"));
+            }
+            return layout.child(root).into_any_element();
+        }
+        if !s.available.is_empty() {
+            root = root.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(heading("其他设备的同步"))
+                    .child(muted(format!("{} 项", s.available.len()))),
+            );
+            for (ix, o) in s.available.iter().enumerate() {
+                root = root.child(self.offer(ix, o, cx));
+            }
+        }
+        if !s.tasks.is_empty() {
+            root = root.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(heading("本机同步"))
+                    .child(muted(format!("{} 个任务", s.tasks.len()))),
+            );
+            for (ix, t) in s.tasks.iter().enumerate() {
+                root = root.child(self.task(ix, t, s, cx));
+            }
+        } else if s.available.is_empty() {
+            root = root.child(
+                v_flex()
+                    .items_center()
+                    .py_8()
+                    .gap_2()
+                    .child(heading("还没有同步任务"))
+                    .child(muted(
+                        "点击“添加同步”选择本机文件夹，其他设备可加入同一任务。",
+                    )),
+            );
+        }
+        layout.child(root).into_any_element()
+    }
+
+    fn ui(&self, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+        if let Some(editor) = &self.editor {
+            editor.render(s, cx)
+        } else {
+            self.list(s, cx)
         }
     }
-    pub(super) fn popup(&mut self, ctx: &egui::Context, desktop: &mut DesktopSession) {
-        let s = &desktop.state.files;
-        if self.scope != s.scope {
-            *self = Self {
-                scope: s.scope.clone(),
+
+    pub(super) fn preview_pending(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.preview_pending())
+    }
+}
+
+fn modal_shell(id: &'static str, width: f32, content: gpui::Div) -> AnyElement {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x060a0fcc))
+        .p_5()
+        .child(content.max_w(px(width)).flex_shrink_0())
+        .into_any_element()
+}
+
+fn restore_modal(h: Head, version: i64, cx: &mut Context<GuiApp>) -> AnyElement {
+    let dialog = card()
+        .p_5()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_center()
+                        .size(px(32.))
+                        .rounded_lg()
+                        .bg(rgb(TINT))
+                        .text_color(rgb(ACCENT))
+                        .child(Icon::new(IconName::Undo2).size_4()),
+                )
+                .child(heading("确认恢复")),
+        )
+        .child(div().text_sm().text_color(rgb(TEXT)).child(format!(
+            "将 {} 恢复到 v{}，作为新版本同步到其他设备？",
+            h.path, h.version
+        )))
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("restore-cancel")
+                        .outline()
+                        .label("取消")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.files.restore = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("restore-confirm")
+                        .primary()
+                        .label("恢复")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.files.restore = None;
+                            app.files_send(Action::Restore(h.clone(), version));
+                            cx.notify();
+                        })),
+                ),
+        );
+    modal_shell("files-restore-modal", 460., dialog)
+}
+
+fn conflict_modal(c: Conflict, cx: &mut Context<GuiApp>) -> AnyElement {
+    let local_deleted = c.local.is_none();
+    let remote_deleted = c.remote.is_none();
+    let mut preview = v_flex()
+        .id("conflict-preview")
+        .flex_1()
+        .min_h_0()
+        .max_h(px(340.))
+        .overflow_scroll()
+        .gap_1()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(CANVAS));
+    let mono = cx.theme().mono_font_family.clone();
+    let mut has_lines = false;
+    for line in c.preview.lines() {
+        has_lines = true;
+        let color = match line.chars().next() {
+            Some('+') => 0x4ade80,
+            Some('-') => DANGER,
+            _ => TEXT,
+        };
+        preview = preview.child(
+            div()
+                .font_family(mono.clone())
+                .text_xs()
+                .text_color(rgb(color))
+                .child(line.to_owned()),
+        );
+    }
+    if !has_lines {
+        preview = preview.child(muted("没有可显示的文本差异"));
+    }
+    let keep_local = c.clone();
+    let take_remote = c.clone();
+    let later = c.clone();
+    let dialog = card()
+        .p_5()
+        .max_h(relative(0.9))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_center()
+                        .size(px(32.))
+                        .rounded_lg()
+                        .bg(rgb(0x2a2418))
+                        .text_color(rgb(WARNING))
+                        .child(Icon::new(IconName::TriangleAlert).size_4()),
+                )
+                .child(heading("文件冲突 · 请选择保留版本")),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child(format!("{} / {}", c.task, c.path)),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .text_sm()
+                .child(div().text_color(rgb(DANGER)).child(format!(
+                    "− 本机{}",
+                    if local_deleted { "（删除）" } else { "" }
+                )))
+                .child(div().text_color(rgb(ACCENT)).child(format!(
+                    "+ 服务器 v{}{}",
+                    c.version,
+                    if remote_deleted { "（删除）" } else { "" }
+                ))),
+        )
+        .child(preview)
+        .child(
+            h_flex()
+                .justify_end()
+                .flex_wrap()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("conflict-later")
+                        .ghost()
+                        .label("稍后处理")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.files.dismissed.push(later.clone());
+                            app.files.selected = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("conflict-local")
+                        .outline()
+                        .label("保留本机")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.files.dismissed.push(keep_local.clone());
+                            app.files.selected = None;
+                            app.files_send(Action::Choose(keep_local.clone(), true));
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("conflict-remote")
+                        .primary()
+                        .label("采用服务器")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.files.dismissed.push(take_remote.clone());
+                            app.files.selected = None;
+                            app.files_send(Action::Choose(take_remote.clone(), false));
+                            cx.notify();
+                        })),
+                ),
+        );
+    modal_shell("files-conflict-modal", 640., dialog)
+}
+
+impl GuiApp {
+    pub(super) fn files_send(&mut self, action: Action) {
+        send(&mut self.desktop, action);
+    }
+
+    pub(super) fn ui_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let scope = self.desktop.state.files.scope.clone();
+        if self.files.scope != scope {
+            self.files = Page {
+                scope,
                 ..Default::default()
             };
         }
-        if let Some((h, version)) = self.restore.clone() {
-            egui::Window::new("确认恢复")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(format!(
-                        "将 {} 恢复到 v{}，作为新版本同步到其他设备？",
-                        h.path, h.version
-                    ));
-                    if ui.button("恢复").clicked() {
-                        send(desktop, Action::Restore(h, version));
-                        self.restore = None;
-                    }
-                    if ui.button("取消").clicked() {
-                        self.restore = None;
-                    }
-                });
-            return;
+        let mut action = None;
+        let mut close = false;
+        if let Some(editor) = self.files.editor.as_mut() {
+            editor.ensure_inputs(window, cx);
+            match editor.tick(&self.desktop.state.files) {
+                Tick::Close => close = true,
+                Tick::Action(a) => action = Some(a),
+                Tick::Render => {}
+            }
         }
-        self.dismissed.retain(|c| s.conflicts.contains(c));
-        let Some(c) = self
+        if close {
+            self.files.editor = None;
+        }
+        if let Some(action) = action {
+            self.files_send(action);
+        }
+        let s = &self.desktop.state.files;
+        let page = self.files.ui(s, cx);
+        v_flex()
+            .id("files-page")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(page)
+            .into_any_element()
+    }
+
+    pub(super) fn files_popup(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let scope = self.desktop.state.files.scope.clone();
+        if self.files.scope != scope {
+            self.files = Page {
+                scope,
+                ..Default::default()
+            };
+        }
+        if let Some((h, version)) = self.files.restore.clone() {
+            return Some(restore_modal(h, version, cx));
+        }
+        let s = &self.desktop.state.files;
+        self.files.dismissed.retain(|c| s.conflicts.contains(c));
+        let selected = self
+            .files
             .selected
             .clone()
             .filter(|c| s.conflicts.contains(c))
             .or_else(|| {
                 s.conflicts
                     .iter()
-                    .find(|c| !self.dismissed.contains(c))
+                    .find(|c| !self.files.dismissed.contains(c))
                     .cloned()
-            })
-        else {
-            self.selected = None;
-            return;
-        };
-        let mut choice = None;
-        egui::Window::new("文件冲突 · 请选择保留版本")
-            .default_width(620.)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.strong(format!("{} / {}", c.task, c.path));
-                ui.label(format!(
-                    "− 本机 {}     + 服务器 v{} {}",
-                    if c.local.is_none() {
-                        "（删除）"
-                    } else {
-                        ""
-                    },
-                    c.version,
-                    if c.remote.is_none() {
-                        "（删除）"
-                    } else {
-                        ""
-                    }
-                ));
-                egui::ScrollArea::both().max_height(340.).show(ui, |ui| {
-                    for line in c.preview.lines() {
-                        let color = match line.chars().next() {
-                            Some('+') => egui::Color32::from_rgb(35, 165, 105),
-                            Some('-') => ui.visuals().error_fg_color,
-                            _ => ui.visuals().text_color(),
-                        };
-                        ui.label(egui::RichText::new(line).monospace().color(color));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("保留本机").clicked() {
-                        choice = Some(true);
-                    }
-                    if ui.button("采用服务器").clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button("稍后处理").clicked() {
-                        self.dismissed.push(c.clone());
-                        self.selected = None;
-                    }
-                });
             });
-        if let Some(local) = choice {
-            self.dismissed.push(c.clone());
-            self.selected = None;
-            send(desktop, Action::Choose(c.clone(), local));
-        }
+        let Some(c) = selected else {
+            self.files.selected = None;
+            return None;
+        };
+        self.files.selected = Some(c.clone());
+        Some(conflict_modal(c, cx))
     }
 }

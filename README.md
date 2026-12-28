@@ -6,7 +6,7 @@
 
 | 目录 | 技术栈 | 用途 |
 | --- | --- | --- |
-| [`syncclipboard/`](syncclipboard/README.md) | Rust + Tokio + Axum + egui | SyncClipboard 服务端、CLI 客户端与桌面 GUI 的完整重写，保持官方 HTTP / WebDAV / SignalR 协议 |
+| [`syncclipboard/`](syncclipboard/README.md) | Rust + Tokio + Axum + GPUI | SyncClipboard 服务端、CLI 客户端与桌面 GUI 的完整重写，保持官方 HTTP / WebDAV / SignalR 协议 |
 
 各项目独立构建和测试，根目录只提供 Cargo workspace 聚合，不定义共享依赖或统一入口。后续新增项目时，在根 `Cargo.toml` 的 `members` 中加入对应目录。
 

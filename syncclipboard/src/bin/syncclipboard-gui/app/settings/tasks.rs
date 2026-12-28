@@ -1,14 +1,11 @@
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
-use eframe::egui;
 use syncclipboard::client::api::ClientApiError;
 use syncclipboard::client::config::{AppPaths, ClientConfig};
 use syncclipboard::client::desktop::Feedback;
 use syncclipboard::client::platform::{AutostartTarget, set_autostart};
 use syncclipboard::client::remote::RemoteClient;
 
-use super::super::super::theme::MUTED;
 use super::Settings;
 
 #[derive(Clone, Copy)]
@@ -33,7 +30,7 @@ pub(super) enum TaskResult {
 
 impl Settings {
     pub(in crate::app) fn poll_task(&mut self) -> bool {
-        if let Some((action, _, result)) = &self.settings_task {
+        if let Some((action, result)) = &self.settings_task {
             let action = *action;
             let feedback = match result.try_recv() {
                 Ok(feedback) => Some(feedback),
@@ -56,18 +53,15 @@ impl Settings {
 
     pub(super) fn run_settings_task(
         &mut self,
-        ctx: &egui::Context,
         action: SettingsAction,
         work: impl FnOnce() -> TaskResult + Send + 'static,
     ) {
         *self.settings_result(action) = None;
         let (tx, rx) = mpsc::channel();
-        let repaint = ctx.clone();
         match std::thread::Builder::new().spawn(move || {
             let _ = tx.send(work());
-            repaint.request_repaint();
         }) {
-            Ok(_) => self.settings_task = Some((action, Instant::now(), rx)),
+            Ok(_) => self.settings_task = Some((action, rx)),
             Err(error) => {
                 *self.settings_result(action) = Some(Feedback {
                     text: format!("无法启动设置任务：{error}。请重试。"),
@@ -83,13 +77,6 @@ impl Settings {
             SettingsAction::Test => &mut self.connection_feedback,
         }
     }
-}
-
-pub(super) fn task_status(ui: &mut egui::Ui, label: &str, started: Instant) {
-    if started.elapsed() >= Duration::from_millis(150) {
-        ui.add(egui::Spinner::new().size(16.0));
-    }
-    ui.colored_label(MUTED, label);
 }
 
 pub(super) fn save_settings(config: ClientConfig, paths: AppPaths) -> TaskResult {

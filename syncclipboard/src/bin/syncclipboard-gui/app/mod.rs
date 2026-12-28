@@ -4,24 +4,61 @@ mod history;
 mod overview;
 mod settings;
 
-use std::time::Duration;
-
-use eframe::egui;
-use syncclipboard::client::config::{AppPaths, ClientConfig};
-use syncclipboard::client::desktop::DesktopAction;
-
-use super::theme::{CANVAS, MUTED, PANEL, confirmation, quiet_button, table_header};
+use super::theme::{ACCENT, CANVAS, LINE, MUTED, PANEL, TEXT, TINT, badge, muted};
 use desktop::DesktopSession;
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, Render, ScrollHandle, Timer, Window, div, prelude::*,
+    px, rgb,
+};
+use gpui_component::{
+    Disableable, Icon, IconName, Root, Sizable,
+    button::{Button, ButtonVariants},
+    clipboard::Clipboard,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    spinner::Spinner,
+    v_flex,
+};
 use history::HistoryPage;
 use settings::Settings;
+use std::time::Duration;
+use syncclipboard::client::config::{AppPaths, ClientConfig};
+use syncclipboard::client::desktop::DesktopAction;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
-    Files,
     History,
-    Settings,
+    Files,
     Logs,
+    Settings,
+}
+impl Tab {
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::History,
+        Self::Files,
+        Self::Logs,
+        Self::Settings,
+    ];
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "同步概览",
+            Self::History => "剪贴板历史",
+            Self::Files => "文件同步",
+            Self::Logs => "运行日志",
+            Self::Settings => "设置",
+        }
+    }
+    fn icon(self) -> IconName {
+        match self {
+            Self::Overview => IconName::LayoutDashboard,
+            Self::History => IconName::GalleryVerticalEnd,
+            Self::Files => IconName::Folder,
+            Self::Logs => IconName::SquareTerminal,
+            Self::Settings => IconName::Settings,
+        }
+    }
 }
 
 pub(super) struct GuiApp {
@@ -31,157 +68,362 @@ pub(super) struct GuiApp {
     history: HistoryPage,
     files: files::Page,
     tab: Tab,
-    log_search: String,
+    log_search: Option<Entity<InputState>>,
+    log_scroll: ScrollHandle,
     confirm_clear_logs: bool,
+    more_actions: bool,
 }
-
 impl GuiApp {
     pub(super) fn new(
         paths: AppPaths,
         config: ClientConfig,
         no_proxy: bool,
     ) -> anyhow::Result<Self> {
-        let settings = Settings::new(config, no_proxy);
         let desktop = DesktopSession::new(&paths, no_proxy)?;
         Ok(Self {
             paths,
-            settings,
+            settings: Settings::new(config, no_proxy),
             desktop,
             history: HistoryPage::new(),
             files: files::Page::default(),
             tab: Tab::Overview,
-            log_search: String::new(),
+            log_search: None,
+            log_scroll: ScrollHandle::new(),
             confirm_clear_logs: false,
+            more_actions: false,
         })
     }
-
-    fn show_confirmation_or_detail(&mut self, ctx: &egui::Context) {
-        if self.history.show_delete_dialog(
-            ctx,
-            self.settings.config().sync.history_sync_on,
-            &mut self.desktop,
-        ) {
-            return;
-        }
-        if self.confirm_clear_logs {
-            if let Some(confirmed) = confirmation(
-                ctx,
-                "清空日志视图",
-                "清空本次运行已显示的日志，不影响同步或历史记录。",
-                "清空日志",
-            ) {
-                if confirmed {
-                    self.desktop.action(DesktopAction::ClearLogs);
+    pub(super) fn attach(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(not(windows))]
+        {
+            let view = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                if view
+                    .upgrade()
+                    .is_some_and(|v| v.read(cx).desktop.has_tray())
+                {
+                    window.minimize_window();
+                    false
+                } else {
+                    true
                 }
-                self.confirm_clear_logs = false;
+            });
+        }
+        self.desktop.tick(window);
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                Timer::after(Duration::from_millis(200)).await;
+                if view
+                    .update_in(cx, |app, window, cx| app.tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
             }
-        } else if !self.settings.show_reload_dialog(ctx, &self.paths) {
-            self.history
-                .show_detail(ctx, &mut self.desktop, &self.paths);
-        }
+        })
+        .detach();
+        self
     }
-
-    fn ui_logs(&mut self, ui: &mut egui::Ui) {
-        table_header().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("运行日志");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.log_search)
-                        .hint_text("搜索日志")
-                        .desired_width(200.0),
-                );
-                if !self.log_search.is_empty() && ui.add(quiet_button("重置")).clicked() {
-                    self.log_search.clear();
-                }
-                ui.colored_label(MUTED, format!("共 {} 条", self.desktop.state.logs.len()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.desktop.state.logs.is_empty(),
-                            quiet_button("清空日志"),
-                        )
-                        .on_disabled_hover_text("当前没有日志")
-                        .clicked()
-                    {
-                        self.confirm_clear_logs = true;
-                    }
-                });
-            });
-        });
-        egui::Frame::new()
-            .fill(PANEL)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("runtime_log")
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        if self.desktop.state.logs.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label("当前没有日志");
-                            ui.colored_label(MUTED, "新的运行事件会显示在这里。");
-                        }
-                        let query = self.log_search.trim();
-                        let mut matched = false;
-                        for line in &self.desktop.state.logs {
-                            if !line.contains(query) {
-                                continue;
-                            }
-                            matched = true;
-                            ui.horizontal_top(|ui| {
-                                ui.style_mut().interaction.selectable_labels = true;
-                                if let Some((time, message)) = line.split_once("] ") {
-                                    ui.colored_label(
-                                        MUTED,
-                                        egui::RichText::new(time.trim_start_matches('['))
-                                            .monospace(),
-                                    );
-                                    ui.add(egui::Label::new(message).wrap());
-                                } else {
-                                    ui.add(egui::Label::new(line).wrap());
-                                }
-                            });
-                        }
-                        if !matched && !self.desktop.state.logs.is_empty() {
-                            ui.colored_label(MUTED, "没有匹配的日志");
-                        }
-                    });
-            });
-    }
-}
-
-impl eframe::App for GuiApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let bar = egui::Frame::new()
-            .fill(PANEL)
-            .inner_margin(egui::Margin::symmetric(16, 8));
-        egui::Panel::top("top_panel")
-            .frame(bar)
-            .show(ui, |ui| self.ui_top(ui));
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CANVAS).inner_margin(16))
-            .show(ui, |ui| match self.tab {
-                Tab::Overview => self.ui_overview(ui),
-                Tab::Files => self.files.show(ui,&mut self.desktop),
-                Tab::History => self.history.show(ui, &self.paths, &mut self.desktop),
-                Tab::Settings => self.settings.show(ui, &self.paths),
-                Tab::Logs => self.ui_logs(ui),
-            });
-        self.show_confirmation_or_detail(ui.ctx());
-        self.files.popup(ui.ctx(),&mut self.desktop);
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(250));
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.settings.task_pending();
         if self.settings.poll_task() {
             self.desktop.action(DesktopAction::ApplySaved);
         }
-        self.desktop.tick(ctx);
+        let changed = self.desktop.tick(window);
         if self.desktop.take_history_changed() {
             self.history.request_refresh();
         }
+        let preview_pending = self.tab == Tab::Files && self.files.preview_pending();
+        if changed || busy != self.settings.task_pending() || preview_pending {
+            if !self.desktop.running() {
+                self.more_actions = false;
+            }
+            if self.tab == Tab::Logs
+                && self.log_scroll.offset().y + self.log_scroll.max_offset().height <= px(1.)
+            {
+                self.log_scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+    fn navigate(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.confirm_clear_logs = false;
+        self.more_actions = false;
+        self.tab = tab;
+        if tab == Tab::Files && !self.desktop.state.files.scope.is_empty() {
+            self.desktop.action(DesktopAction::Files(
+                self.desktop.state.files.scope.clone(),
+                syncclipboard::client::file_sync::Action::Refresh,
+            ));
+        }
+        if tab == Tab::Logs {
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+    fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut side = v_flex()
+            .w(px(if compact { 64. } else { 184. }))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(0x151b22))
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .p_3()
+            .gap_1()
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .gap_2()
+                    .justify_center()
+                    .mb_2()
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .size(px(32.))
+                            .rounded_lg()
+                            .bg(rgb(LINE))
+                            .text_color(rgb(TEXT))
+                            .child(
+                                v_flex()
+                                    .items_center()
+                                    .child(Icon::new(IconName::ArrowRight).size_5().mb(px(-5.)))
+                                    .child(Icon::new(IconName::ArrowLeft).size_5().mt(px(-5.))),
+                            ),
+                    )
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_base()
+                                .child("SyncClipboard"),
+                        )
+                    }),
+            );
+        for tab in Tab::ALL {
+            let active = self.tab == tab;
+            side = side.child(
+                h_flex()
+                    .id(tab.title())
+                    .tab_index(0)
+                    .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            app.navigate(tab, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .focus(|s| s.border_2().border_color(rgb(ACCENT)))
+                    .h(px(36.))
+                    .px_3()
+                    .gap_3()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .when(compact, |d| {
+                        d.justify_center().tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tab.title()).build(window, cx)
+                        })
+                    })
+                    .when(active, |d| {
+                        d.bg(rgb(TINT))
+                            .text_color(rgb(ACCENT))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgb(LINE)).text_color(rgb(TEXT)))
+                    })
+                    .child(Icon::new(tab.icon()).size_5())
+                    .when(!compact, |d| d.child(tab.title()))
+                    .on_click(cx.listener(move |app, _, _, cx| app.navigate(tab, cx))),
+            );
+        }
+        side
+    }
+    fn ui_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let search = self.log_search.get_or_insert_with(|| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志"));
+            cx.subscribe(&input, |app, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    app.log_scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+            })
+            .detach();
+            input
+        });
+        let query = search.read(cx).value();
+        let logs = &self.desktop.state.logs;
+        let mut list = v_flex()
+            .id("logs")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.log_scroll)
+            .rounded_lg()
+            .bg(rgb(PANEL));
+        let mut count = 0;
+        for (ix, line) in logs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.contains(query.trim()))
+        {
+            count += 1;
+            let (time, message) = line.split_once("] ").unwrap_or(("", line));
+            list = list.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_start()
+                    .px_3()
+                    .py_1()
+                    .min_h(px(28.))
+                    .text_size(px(13.))
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .hover(|d| d.bg(rgb(LINE)))
+                    .child(muted(time.trim_start_matches('[').to_owned()).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().child(message.to_owned()))
+                    .child(Clipboard::new(("copy-log", ix)).value(line.clone())),
+            );
+        }
+        if count == 0 {
+            list = list.child(
+                muted(if logs.is_empty() {
+                    "还没有运行日志。启动同步后，新日志会显示在这里。"
+                } else {
+                    "没有匹配的日志，试试其他关键词"
+                })
+                .p_6(),
+            );
+        }
+        let toolbar = if self.confirm_clear_logs {
+            h_flex()
+                .gap_2()
+                .child(muted("清空本次运行的日志？不会删除剪贴板历史。").flex_1())
+                .child(
+                    Button::new("cancel-clear")
+                        .label("取消")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.confirm_clear_logs = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("confirm-clear")
+                        .danger()
+                        .label("确认清空")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.confirm_clear_logs = false;
+                            app.desktop.action(DesktopAction::ClearLogs);
+                            cx.notify();
+                        })),
+                )
+        } else {
+            h_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(px(340.))
+                        .child(Input::new(search).prefix(IconName::Search).cleanable(true)),
+                )
+                .child(muted(format!("{count} / {} 条", logs.len())))
+                .child(div().flex_1())
+                .child(
+                    Button::new("clear")
+                        .outline()
+                        .label("清空日志")
+                        .disabled(logs.is_empty())
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.confirm_clear_logs = true;
+                            cx.notify();
+                        })),
+                )
+        };
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_4()
+            .child(toolbar)
+            .child(list)
+            .into_any_element()
+    }
+}
+impl Render for GuiApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < px(900.);
+        let page = match self.tab {
+            Tab::Overview => self.ui_overview(cx),
+            Tab::Files => self.ui_files(window, cx),
+            Tab::History => self.ui_history(window, cx),
+            Tab::Settings => self.ui_settings(window, cx),
+            Tab::Logs => self.ui_logs(window, cx),
+        };
+        let popup = self.files_popup(window, cx);
+        let state = &self.desktop.state;
+        let remote = state.active_server.as_ref().filter(|_| state.running);
+        let busy = state.pending;
+        h_flex()
+            .relative()
+            .size_full()
+            .bg(rgb(CANVAS))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .child(self.sidebar(compact, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        h_flex()
+                            .h(px(48.))
+                            .px_4()
+                            .gap_4()
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.tab.title()),
+                            )
+                            .when(self.tab != Tab::Overview, |bar| {
+                                bar.when_some(remote, |bar, server| {
+                                    bar.child(muted(server.address.clone()).min_w_0().truncate())
+                                })
+                            }),
+                    )
+                    .child(v_flex().flex_1().min_h_0().px_4().py_3().child(page))
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .h(px(32.))
+                            .px_4()
+                            .gap_3()
+                            .bg(rgb(PANEL))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .child(badge(
+                                state.status.label(),
+                                overview::status_color(state.status),
+                            ))
+                            .when(busy, |bar| {
+                                bar.child(Spinner::new().small()).child(muted("同步中…"))
+                            })
+                            .when_some(remote, |bar, r| {
+                                bar.child(div().flex_1()).child(muted(format!(
+                                    "自动上传 {}　自动拉取 {}　历史同步 {}",
+                                    if r.auto_upload { "开" } else { "关" },
+                                    if r.auto_pull { "开" } else { "关" },
+                                    if r.history_sync { "开" } else { "关" }
+                                )))
+                            }),
+                    ),
+            )
+            .children(popup)
+            .children(Root::render_dialog_layer(window, cx))
+            .children(Root::render_notification_layer(window, cx))
     }
 }

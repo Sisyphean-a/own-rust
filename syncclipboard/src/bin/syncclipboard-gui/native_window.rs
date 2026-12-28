@@ -1,22 +1,24 @@
-use eframe::egui;
-
 use super::theme::{PANEL, TEXT};
 
-pub(super) fn configure_native_window(cc: &eframe::CreationContext<'_>) {
+pub(super) fn configure_native_window(cc: &gpui::Window, cx: &mut gpui::App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
 
-    let Ok(handle) = cc.window_handle() else {
+    let Ok(handle) = HasWindowHandle::window_handle(cc) else {
         return;
     };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
-    if let Err(error) = fit_native_window(hwnd) {
-        tracing::warn!("无法按显示器工作区调整启动窗口：{error}");
-    }
     install_native_titlebar(hwnd);
+    // SetWindowPos 会同步回调 GPUI；等 open_window 释放应用借用后再调整。
+    cx.spawn(async move |_| {
+        if let Err(error) = fit_native_window(hwnd) {
+            tracing::warn!("无法按显示器工作区调整启动窗口：{error}");
+        }
+    })
+    .detach();
 }
 
 fn fit_native_window(hwnd: windows::Win32::Foundation::HWND) -> anyhow::Result<()> {
@@ -83,8 +85,7 @@ fn install_native_titlebar(hwnd: windows::Win32::Foundation::HWND) {
         return;
     }
 
-    let colorref = |color: egui::Color32| u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
-    // eframe 此时尚未显示窗口。背景与文字一起设定，避免首帧使用不同主题的颜色。
+    let colorref = |color: u32| color.swap_bytes() >> 8;
     for (attribute, value) in [
         (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
         (DWMWA_CAPTION_COLOR, colorref(PANEL)),

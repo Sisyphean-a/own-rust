@@ -2,7 +2,7 @@
 
 ## 职责
 
-在 `syncclipboard/` 内以 Rust 重写 SyncClipboard：提供与官方服务端协议兼容的独立服务端、剪贴板同步客户端（CLI 与 egui 桌面 GUI）、历史同步与管理能力。
+在 `syncclipboard/` 内以 Rust 重写 SyncClipboard：提供与官方服务端协议兼容的独立服务端、剪贴板同步客户端（CLI 与 GPUI 桌面 GUI）、历史同步与管理能力。
 
 ## 边界
 
@@ -24,7 +24,7 @@
 - [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。
 - [`syncclipboard-gui.rs`](../../../syncclipboard/src/bin/syncclipboard-gui.rs) 只负责启动组装。`syncclipboard-gui/app` 组合设置、历史页面和桌面会话；页面各自持有编辑状态，桌面会话收发后台动作和状态，不另立同步流程。托盘菜单按同步运行状态只暴露启动或停止，运行时另提供彻底重启；[`DesktopController`](../../../syncclipboard/src/client/desktop.rs) 在彻底重启前先校验磁盘配置并准备新运行时，避免无效配置中断正在运行的会话。设置写入后发送 `ApplySaved`，由后台按最新运行状态重连或自动启动，不能覆盖用户主动停止的决定；明确保存空地址会停止旧连接。
 - Windows GUI 构建通过 [`build.rs`](../../../syncclipboard/build.rs) 复用运行时的[图标绘制](../../../syncclipboard/src/client/desktop/icon.rs)，生成多尺寸 ICO 并只嵌入 GUI 的 EXE，避免资源管理器、主窗口和托盘的图标分开维护。
-- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的 [Win32/GDI 面板进程](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history/panel.rs)。快捷面板不初始化 egui 或 OpenGL，保留与托盘后台的进程隔离；管理窗口仍使用 egui。热键占用不阻止采集，释放后由后台重新注册；唤出时后台在逐屏 DPI 上下文中读取并传递鼠标物理坐标，面板再按目标显示器的 DPI 和工作区定位，不改变回贴目标。面板只渲染可见行；行内缩略图和悬停原图预览分开解码，非交错 PNG 逐行采样，原图预览不超过当前工作区，离开后不保留；托盘进程不缓存预览。本机复制与远端写入走同一剪贴板采集路径。托盘在 Windows 写入成功、释放剪贴板前按变化序号交接 JPEG/PNG 原始字节，采集线程仍先检查历史排除标记和序号；无对应原图时按系统剪贴板读取。图片按实际存储字节和像素数单独限额，超限报告到桌面日志。系统剪贴板适配仅为面板回贴附加排除标记，标记与内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
+- Windows 的[本地剪贴板历史](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history.rs)由托盘后台独立采集，使用单独的 SQLite 库和按需启动的 [Win32/GDI 面板进程](../../../syncclipboard/src/bin/syncclipboard-gui/quick_history/panel.rs)。快捷面板不初始化 GPUI，保留与托盘后台的进程隔离。热键占用不阻止采集，释放后由后台重新注册；唤出时后台在逐屏 DPI 上下文中读取并传递鼠标物理坐标，面板再按目标显示器的 DPI 和工作区定位，不改变回贴目标。面板只渲染可见行；行内缩略图和悬停原图预览分开解码，非交错 PNG 逐行采样，原图预览不超过当前工作区，离开后不保留；托盘进程不缓存预览。本机复制与远端写入走同一剪贴板采集路径。托盘在 Windows 写入成功、释放剪贴板前按变化序号交接 JPEG/PNG 原始字节，采集线程仍先检查历史排除标记和序号；无对应原图时按系统剪贴板读取。图片按实际存储字节和像素数单独限额，超限报告到桌面日志。系统剪贴板适配仅为面板回贴附加排除标记，标记与内容在同一次写入中提交。领域边界见 [SyncClipboard 领域上下文](../../requirements/contexts/syncclipboard.md)。
 
 ## 依赖方向
 
@@ -54,7 +54,7 @@
 
 - 服务端兼容官方 EF Core 数据库，支持与官方服务端之间切换；客户端不读取官方客户端本地配置。
 - 系统剪贴板适配见 [`client/clipboard.rs`](../../../syncclipboard/src/client/clipboard.rs)。Windows 和 Linux 支持文本、图片及文件列表；macOS 只支持文本与图片。Linux 使用 arboard 的 X11 或 Wayland Data Control 后端，并在客户端运行期间保留句柄，避免写入后立即失去剪贴板所有权。
-- GUI 覆盖状态、配置、历史和一次性操作，包含系统托盘、开机启动和单实例。Windows 用同一个 EXE 运行常驻后台和按需窗口：后台独占托盘、同步引擎和单实例锁，不初始化 egui；管理窗口通过匿名管道与后台通信，本地剪贴板历史面板可通过全局快捷键打开，窗口关闭后退出各自的图形进程。非 Windows 保持同进程桌面宿主，没有本地快捷面板。未实现自动更新和完整 i18n。
+- GUI 覆盖状态、配置、历史和一次性操作，包含系统托盘、开机启动和单实例。Windows 用同一个 EXE 运行常驻后台和按需窗口：后台独占托盘、同步引擎和单实例锁，不初始化 GPUI；[管理窗口](../../../syncclipboard/src/bin/syncclipboard-gui/app/mod.rs)使用 GPUI 与 gpui-component，通过匿名管道与后台通信，本地剪贴板历史面板可通过全局快捷键打开，窗口关闭后退出各自的图形进程。非 Windows 保持同进程桌面宿主，没有本地快捷面板。未实现自动更新和完整 i18n。
 - 客户端实现官方 SyncClipboard、WebDAV、S3 三种远端；WebDAV/S3 仅同步当前 profile，不提供远端历史。
 - 客户端可关闭自动历史同步；此开关不改变当前 profile 的兼容上传下载和本地数据管理。GUI 不进入历史页就不打开列表用的历史库。
 - 不复刻官方桌面 UI 的视觉细节。

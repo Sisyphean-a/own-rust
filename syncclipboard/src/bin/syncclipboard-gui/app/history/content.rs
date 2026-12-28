@@ -1,26 +1,34 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
-use eframe::egui;
+use anyhow::{Context as _, Result, ensure};
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, RenderImage, SharedString, Window, div, img, prelude::*,
+    px, rgb,
+};
+use gpui_component::{
+    Disableable as _, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    tooltip::Tooltip,
+};
 use syncclipboard::client::clipboard::{Clipboard, ClipboardWrite, create_clipboard};
 use syncclipboard::client::history::LocalRecord;
 use syncclipboard::core::model::ProfileType;
 use syncclipboard::core::profile::Profile;
 
-use super::super::super::theme::{DANGER, MUTED, SUCCESS, primary};
+use super::super::super::theme::{ACCENT, CANVAS, DANGER, LINE, MUTED};
+use super::super::GuiApp;
 
-// 只读当前页可见的本机图片；一次解码一张，翻页时释放不再使用的纹理。
+// 只读当前页可见的本机图片；一次解码一张，翻页时释放不再使用的缓冲。
 pub(super) struct Content {
-    images: HashMap<String, Result<egui::TextureHandle>>,
-    loading: Option<(String, Task<egui::TextureHandle>)>,
+    images: HashMap<String, Result<Arc<RenderImage>>>,
+    loading: Option<String>,
     clipboard: Arc<dyn Clipboard>,
-    copying: Option<(i64, Task<()>)>,
+    copying: Option<i64>,
     copied: Option<(i64, Result<()>)>,
 }
-
-type Task<T> = mpsc::Receiver<Result<T>>;
 
 impl Default for Content {
     fn default() -> Self {
@@ -42,179 +50,274 @@ impl Content {
         self.copied = None;
     }
 
-    pub(super) fn poll(&mut self) {
-        if let Some((hash, task)) = &self.loading
-            && let Some(result) = poll(task)
-        {
-            self.images.insert(hash.clone(), result);
-            self.loading = None;
-        }
-        if let Some((id, task)) = &self.copying
-            && let Some(result) = poll(task)
-        {
-            self.copied = Some((*id, result));
-            self.copying = None;
-        }
-    }
-
     pub(super) fn image(
         &mut self,
-        ui: &mut egui::Ui,
         record: &LocalRecord,
         dir: &Path,
         detail: bool,
-    ) {
-        let size = if detail {
-            egui::vec2(ui.available_width(), 176.0)
+        window: &mut Window,
+        cx: &mut Context<GuiApp>,
+    ) -> AnyElement {
+        let mut container = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .overflow_hidden()
+            .bg(rgb(CANVAS))
+            .border_1()
+            .border_color(rgb(LINE));
+        container = if detail {
+            container.w_full().h(px(176.0))
         } else {
-            egui::vec2(64.0, 44.0)
+            container.size_full()
         };
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-        if !ui.is_rect_visible(rect) {
-            return;
+
+        let existing = self.images.get(&record.hash).map(|result| match result {
+            Ok(image) => Ok(image.clone()),
+            Err(error) => Err(format!("{error:#}")),
+        });
+        if let Some(existing) = existing {
+            return match existing {
+                Ok(image) => container
+                    .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .into_any_element(),
+                Err(message) => {
+                    let label = if detail {
+                        "无法预览本机图片"
+                    } else {
+                        "无预览"
+                    };
+                    let tip = SharedString::from(message);
+                    container
+                        .id(SharedString::from(format!(
+                            "history-image-error-{}",
+                            record.id
+                        )))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(
+                            div()
+                                .px_2()
+                                .text_center()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(label),
+                        )
+                        .into_any_element()
+                }
+            };
         }
-        let message = match self.images.get(&record.hash) {
-            Some(Ok(texture)) => {
-                let image = egui::Image::new(texture).fit_to_exact_size(size);
-                let original = texture.resolution_vec2();
-                let scale = (size.x / original.x).min(size.y / original.y).min(1.0);
-                image.paint_at(
-                    ui,
-                    egui::Rect::from_center_size(rect.center(), original * scale),
-                );
-                return;
-            }
-            Some(Err(error)) => {
-                response.on_hover_text(format!("{error:#}"));
-                if detail {
-                    "无法预览本机图片"
-                } else {
-                    "无预览"
-                }
-            }
-            None if !has_source(record) => {
-                if detail {
-                    "本机暂无原图"
-                } else {
-                    "图片"
-                }
-            }
-            None => {
-                if self.loading.is_none() {
-                    let profile = record.to_profile(dir);
-                    let ctx = ui.ctx().clone();
-                    self.loading = Some((
-                        record.hash.clone(),
-                        spawn(ui.ctx(), move || {
-                            let Profile::Image(image) = profile? else {
-                                anyhow::bail!("不是图片记录")
-                            };
-                            let path = image.path.context("本机暂无原图")?;
-                            let reader = image::ImageReader::open(path)?.with_guessed_format()?;
-                            let decoder = reader.into_decoder()?;
-                            let (width, height) = image::ImageDecoder::dimensions(&decoder);
-                            ensure!(
-                                u64::from(width) * u64::from(height) <= 16_777_216,
-                                "图片超过本地预览尺寸限制"
-                            );
-                            let rgba = image::DynamicImage::from_decoder(decoder)?
-                                .thumbnail(720, 360)
-                                .into_rgba8();
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                            Ok(ctx.load_texture(
-                                "history_preview",
-                                pixels,
-                                egui::TextureOptions::LINEAR,
-                            ))
+
+        if !has_source(record) {
+            return container
+                .child(
+                    div()
+                        .px_2()
+                        .text_center()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(if detail {
+                            "本机暂无原图"
+                        } else {
+                            "图片"
                         }),
-                    ));
-                }
-                "加载中…"
-            }
-        };
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            message,
-            egui::TextStyle::Body.resolve(ui.style()),
-            MUTED,
-        );
+                )
+                .into_any_element();
+        }
+
+        if self.loading.is_none() {
+            let hash = record.hash.clone();
+            let profile = record.to_profile(dir);
+            self.loading = Some(hash.clone());
+            let task = cx.spawn_in(window, async move |view, cx| {
+                let result = cx
+                    .background_spawn(async move { profile.and_then(decode_preview) })
+                    .await;
+                let _ = view.update(cx, |app, cx| {
+                    app.history.content.finish_image(hash, result);
+                    cx.notify();
+                });
+            });
+            task.detach();
+        }
+
+        container
+            .child(
+                div()
+                    .px_2()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("加载中…"),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn image_error(&self, record: &LocalRecord) -> Option<String> {
+        match self.images.get(&record.hash) {
+            Some(Err(error)) => Some(format!("{error:#}")),
+            _ => None,
+        }
+    }
+
+    fn finish_image(&mut self, hash: String, result: Result<Arc<RenderImage>>) {
+        if self.loading.as_deref() == Some(hash.as_str()) {
+            self.loading = None;
+        }
+        self.images.insert(hash, result);
     }
 
     pub(super) fn copy_button(
         &mut self,
-        ui: &mut egui::Ui,
         record: &LocalRecord,
-        dir: &Path,
         detail: bool,
-    ) {
+        cx: &mut Context<GuiApp>,
+    ) -> Div {
         if record.is_deleted {
-            return;
+            return h_flex();
         }
         let available = has_source(record);
         let result = self.copied.as_ref().filter(|(id, _)| *id == record.id);
+        let copying_this = self.copying == Some(record.id);
         let label = if !available {
             "无原件"
-        } else if self
-            .copying
-            .as_ref()
-            .is_some_and(|(id, _)| *id == record.id)
-        {
+        } else if copying_this {
             "复制中…"
-        } else if let Some((_, Ok(()))) = result {
+        } else if matches!(result, Some((_, Ok(())))) {
             "已复制"
         } else if result.is_some() {
             "重试复制"
         } else {
             "复制"
         };
-        let button = if detail {
-            primary(label)
+        let enabled = available && self.copying.is_none();
+        let tooltip: SharedString = if !available {
+            "本机没有原内容，无法复制".into()
+        } else if self.copying.is_some() {
+            "正在复制，请稍候".into()
+        } else if let Some((_, Err(error))) = result {
+            format!("复制失败：{error:#}").into()
         } else {
-            egui::Button::new(label)
+            "复制原内容到系统剪贴板，按当前设置自动同步".into()
         };
-        let response = ui
-            .add_enabled(available && self.copying.is_none(), button)
-            .on_hover_text("复制原内容到系统剪贴板，按当前设置自动同步")
-            .on_disabled_hover_text(if available {
-                "正在复制，请稍候"
+
+        let id = SharedString::from(format!("history-copy-{}", record.id));
+        let mut button = Button::new(id)
+            .label(label)
+            .tooltip(tooltip)
+            .disabled(!enabled);
+        button = if detail {
+            button.primary()
+        } else {
+            button.small().outline()
+        };
+        if available && !copying_this {
+            if matches!(result, Some((_, Ok(())))) {
+                button = button.icon(IconName::Check);
             } else {
-                "本机没有原内容，无法复制"
-            });
-        if let Some((_, result)) = result {
-            match result {
-                Err(error) if detail => {
-                    ui.colored_label(DANGER, format!("复制失败：{error:#}"));
-                }
-                Err(error) => {
-                    response
-                        .clone()
-                        .on_hover_text(format!("复制失败：{error:#}"));
-                }
-                Ok(()) if detail => {
-                    ui.colored_label(SUCCESS, "可直接粘贴");
-                }
-                _ => {}
+                button = button.icon(IconName::Copy);
             }
-        } else if detail && !available {
-            ui.colored_label(MUTED, "本机没有原件，暂时无法复制。");
         }
-        if response.clicked() {
-            let profile = record.to_profile(dir);
-            let clipboard = self.clipboard.clone();
-            self.copied = None;
-            self.copying = Some((
-                record.id,
-                spawn(ui.ctx(), move || {
+
+        let record_id = record.id;
+        let button = button.on_click(cx.listener(
+            move |app: &mut GuiApp, _: &ClickEvent, window, cx| {
+                if let Some(record) = app.history.records.iter().find(|r| r.id == record_id) {
+                    app.history
+                        .content
+                        .start_copy(record, &app.paths.history_dir, window, cx);
+                }
+            },
+        ));
+
+        let mut row = h_flex().flex_wrap().items_center().gap_2().child(button);
+        if detail {
+            if let Some((_, result)) = result {
+                match result {
+                    Err(error) => {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(DANGER))
+                                .child(format!("复制失败：{error:#}")),
+                        );
+                    }
+                    Ok(()) => {
+                        row =
+                            row.child(div().text_xs().text_color(rgb(ACCENT)).child("可直接粘贴"));
+                    }
+                }
+            } else if !available {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("本机没有原件，暂时无法复制。"),
+                );
+            }
+        }
+        row
+    }
+
+    fn start_copy(
+        &mut self,
+        record: &LocalRecord,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<GuiApp>,
+    ) {
+        if !has_source(record) || self.copying.is_some() {
+            return;
+        }
+        let id = record.id;
+        let profile = record.to_profile(dir);
+        let clipboard = self.clipboard.clone();
+        self.copied = None;
+        self.copying = Some(id);
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
                     let content = tokio::runtime::Builder::new_current_thread()
                         .build()?
                         .block_on(original_content(profile?))?;
                     clipboard.write(&content)
-                }),
-            ));
-        }
+                })
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                app.history.content.finish_copy(id, result);
+                cx.notify();
+            });
+        });
+        task.detach();
+        cx.notify();
     }
+
+    fn finish_copy(&mut self, id: i64, result: Result<()>) {
+        self.copying = None;
+        self.copied = Some((id, result));
+    }
+}
+
+fn decode_preview(profile: Profile) -> Result<Arc<RenderImage>> {
+    let Profile::Image(image) = profile else {
+        anyhow::bail!("不是图片记录");
+    };
+    let path = image.path.context("本机暂无原图")?;
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let decoder = reader.into_decoder()?;
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    ensure!(
+        u64::from(width) * u64::from(height) <= 16_777_216,
+        "图片超过本地预览尺寸限制"
+    );
+    let mut rgba = image::DynamicImage::from_decoder(decoder)?
+        .thumbnail(720, 360)
+        .into_rgba8();
+    // GPUI 的 RenderImage 使用 BGRA 像素布局。
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
 async fn original_content(mut profile: Profile) -> Result<ClipboardWrite> {
@@ -233,31 +336,6 @@ fn has_source(record: &LocalRecord) -> bool {
             !record.file_paths.is_empty() || record.transfer_data_file.is_some()
         }
         _ => false,
-    }
-}
-
-fn spawn<T: Send + 'static>(
-    ctx: &egui::Context,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Task<T> {
-    let (tx, rx) = mpsc::channel();
-    let repaint = ctx.clone();
-    let sender = tx.clone();
-    if let Err(error) = std::thread::Builder::new().spawn(move || {
-        let _ = sender.send(work());
-        repaint.request_repaint();
-    }) {
-        let _ = tx.send(Err(error.into()));
-        ctx.request_repaint();
-    }
-    rx
-}
-
-fn poll<T>(task: &Task<T>) -> Option<Result<T>> {
-    match task.try_recv() {
-        Ok(result) => Some(result),
-        Err(mpsc::TryRecvError::Empty) => None,
-        Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("后台任务异常结束"))),
     }
 }
 

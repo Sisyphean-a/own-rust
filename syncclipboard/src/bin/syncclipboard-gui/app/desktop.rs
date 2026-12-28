@@ -1,6 +1,4 @@
-use std::time::Instant;
-
-use eframe::egui;
+use gpui::Window;
 use syncclipboard::client::config::AppPaths;
 #[cfg(windows)]
 use syncclipboard::client::desktop::ViewerUpdate;
@@ -14,8 +12,6 @@ use syncclipboard::client::sync::EngineCommand;
 
 pub(super) struct DesktopSession {
     pub(super) state: DesktopState,
-    pub(super) connecting_since: Option<Instant>,
-    pub(super) pending_since: Option<Instant>,
     history_changed: bool,
     #[cfg(windows)]
     updates: std::sync::mpsc::Receiver<ViewerUpdate>,
@@ -25,8 +21,6 @@ pub(super) struct DesktopSession {
     tray: Option<DesktopTray>,
     #[cfg(not(windows))]
     tray_initialized: bool,
-    #[cfg(not(windows))]
-    allow_close: bool,
 }
 
 impl DesktopSession {
@@ -48,10 +42,7 @@ impl DesktopSession {
             tray: None,
             #[cfg(not(windows))]
             tray_initialized: false,
-            #[cfg(not(windows))]
-            allow_close: false,
-            connecting_since: None,
-            pending_since: None,
+
             history_changed: false,
         })
     }
@@ -83,12 +74,6 @@ impl DesktopSession {
     }
 
     fn set_state(&mut self, state: DesktopState) {
-        if state.status != self.state.status {
-            self.connecting_since = (state.status == Connection::Connecting).then(Instant::now);
-        }
-        if state.pending != self.state.pending {
-            self.pending_since = state.pending.then(Instant::now);
-        }
         self.history_changed |= state.history_revision != self.state.history_revision;
         self.state = state;
     }
@@ -120,14 +105,21 @@ impl DesktopSession {
         std::mem::take(&mut self.history_changed)
     }
 
-    pub(super) fn tick(&mut self, ctx: &egui::Context) {
+    #[cfg(not(windows))]
+    pub(super) fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    pub(super) fn tick(&mut self, window: &mut Window) -> bool {
+        let revision = self.state.revision;
+        let status = self.state.status;
         #[cfg(windows)]
         loop {
             match self.updates.try_recv() {
                 Ok(update) => {
                     self.set_state(update.state);
                     if update.focus {
-                        show_window(ctx);
+                        window.activate_window();
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -172,7 +164,7 @@ impl DesktopSession {
                 .unwrap_or_default();
             for action in actions {
                 match action {
-                    TrayAction::Show => show_window(ctx),
+                    TrayAction::Show => window.activate_window(),
                     TrayAction::Toggle => {
                         if self.state.running {
                             self.stop_sync();
@@ -181,20 +173,11 @@ impl DesktopSession {
                         }
                     }
                     TrayAction::Restart => self.action(DesktopAction::Restart),
-                    TrayAction::Exit => {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
+                    TrayAction::Exit => window.remove_window(),
                 }
             }
-            if ctx.input(|input| input.viewport().close_requested())
-                && !self.allow_close
-                && self.tray.is_some()
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
         }
+        self.state.revision != revision || self.state.status != status
     }
 }
 
@@ -214,10 +197,4 @@ fn connect_viewer() -> std::sync::mpsc::Receiver<ViewerUpdate> {
         }
     });
     rx
-}
-
-fn show_window(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
