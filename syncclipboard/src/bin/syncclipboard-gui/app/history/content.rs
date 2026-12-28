@@ -68,7 +68,9 @@ impl Content {
             .border_1()
             .border_color(rgb(LINE));
         container = if detail {
-            container.w_full().h(px(176.0))
+            container
+                .w_full()
+                .h((window.viewport_size().height * 0.55).min(px(480.)))
         } else {
             container.size_full()
         };
@@ -79,9 +81,25 @@ impl Content {
         });
         if let Some(existing) = existing {
             return match existing {
-                Ok(image) => container
-                    .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
-                    .into_any_element(),
+                Ok(image) => {
+                    let tile = container.child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    );
+                    if detail {
+                        return tile.into_any_element();
+                    }
+                    let record = record.clone();
+                    let dir = dir.to_path_buf();
+                    tile.id(("image-preview", record.id as u64))
+                        .tooltip(move |window, cx| {
+                            let profile = record.to_profile(&dir);
+                            cx.new(|cx| HoverImage::new(image.clone(), profile, window, cx))
+                                .into()
+                        })
+                        .into_any_element()
+                }
                 Err(message) => {
                     let label = if detail {
                         "无法预览本机图片"
@@ -131,7 +149,9 @@ impl Content {
             self.loading = Some(hash.clone());
             let task = cx.spawn_in(window, async move |view, cx| {
                 let result = cx
-                    .background_spawn(async move { profile.and_then(decode_preview) })
+                    .background_spawn(
+                        async move { profile.and_then(|p| decode_preview(p, 720, 360)) },
+                    )
                     .await;
                 let _ = view.update(cx, |app, cx| {
                     app.history.content.finish_image(hash, result);
@@ -298,7 +318,77 @@ impl Content {
     }
 }
 
-fn decode_preview(profile: Profile) -> Result<Arc<RenderImage>> {
+// 浮层由 GPUI 随悬停创建和释放；大图只属于当前浮层，不进入整页缩略图缓存。
+struct HoverImage {
+    image: Arc<RenderImage>,
+    error: Option<String>,
+}
+
+impl HoverImage {
+    fn new(
+        image: Arc<RenderImage>,
+        profile: Result<Profile>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scale = window.scale_factor();
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) * scale) as u32;
+        let height = (f32::from(viewport.height) * scale) as u32;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_spawn(async move { decode_preview(profile?, width, height) })
+                .await;
+            let _ = view.update(cx, |preview, cx| {
+                match result {
+                    Ok(image) => {
+                        preview.image = image.clone();
+                        cx.on_release(move |_, cx| cx.defer(move |cx| cx.drop_image(image, None)))
+                            .detach();
+                    }
+                    Err(error) => preview.error = Some(format!("无法读取原图：{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Self { image, error: None }
+    }
+}
+
+impl gpui::Render for HoverImage {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let size = self.image.size(0);
+        let width = size.width.0 as f32;
+        let height = size.height.0 as f32;
+        // 为缩略图留出空间；靠近窗口底部时由 GPUI 将浮层上移。
+        let available = f32::from(viewport.width - window.mouse_position().x) - 88.;
+        let ratio = (available.min(960.) / width)
+            .min((f32::from(viewport.height) - 48.) / height)
+            .clamp(0., 1.);
+        div().pl(px(68.)).child(
+            gpui_component::v_flex()
+                .p_1()
+                .rounded_lg()
+                .shadow_lg()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(CANVAS))
+                .child(
+                    img(self.image.clone())
+                        .w(px(width * ratio))
+                        .h(px(height * ratio))
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+                .when_some(self.error.clone(), |d, message| {
+                    d.child(div().text_sm().text_color(rgb(DANGER)).child(message))
+                }),
+        )
+    }
+}
+
+fn decode_preview(profile: Profile, max_width: u32, max_height: u32) -> Result<Arc<RenderImage>> {
     let Profile::Image(image) = profile else {
         anyhow::bail!("不是图片记录");
     };
@@ -310,9 +400,13 @@ fn decode_preview(profile: Profile) -> Result<Arc<RenderImage>> {
         u64::from(width) * u64::from(height) <= 16_777_216,
         "图片超过本地预览尺寸限制"
     );
-    let mut rgba = image::DynamicImage::from_decoder(decoder)?
-        .thumbnail(720, 360)
-        .into_rgba8();
+    let decoded = image::DynamicImage::from_decoder(decoder)?;
+    let mut rgba = if width > max_width || height > max_height {
+        decoded.thumbnail(max_width, max_height)
+    } else {
+        decoded
+    }
+    .into_rgba8();
     // GPUI 的 RenderImage 使用 BGRA 像素布局。
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);

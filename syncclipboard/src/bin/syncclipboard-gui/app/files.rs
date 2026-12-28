@@ -214,13 +214,14 @@ impl Page {
         let name = t.name.clone();
         let root_display = display(&t.root);
         let root_for_open = root_display.clone();
+        let open = self.files_open.contains(&t.name);
         let mut buttons = h_flex()
             .flex_wrap()
             .items_center()
             .gap_2()
             .child(
                 Button::new(("files-open-dir", ix))
-                    .outline()
+                    .ghost()
                     .label("打开目录")
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let command = if cfg!(windows) {
@@ -251,6 +252,29 @@ impl Page {
                         }
                     })),
             )
+            .child(
+                Button::new(("files-history-toggle", ix))
+                    .ghost()
+                    .icon(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label("文件与版本")
+                    .on_click(cx.listener({
+                        let name = t.name.clone();
+                        let open = !open;
+                        move |app, _, _, cx| {
+                            if open {
+                                app.files.files_open.insert(name.clone());
+                            } else {
+                                app.files.files_open.remove(&name);
+                            }
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(div().flex_1())
             .child(
                 Button::new(("files-leave", ix))
                     .ghost()
@@ -286,8 +310,16 @@ impl Page {
             );
         }
 
-        let mut root = card().child(card_title(IconName::Folder, &t.name, detail));
-        root = root.child(div().text_sm().text_color(rgb(MUTED)).child(root_display));
+        let mut root = card().gap_2().child(
+            h_flex()
+                .gap_3()
+                .child(div().flex_1().min_w_0().child(card_title(
+                    IconName::Folder,
+                    &t.name,
+                    root_display,
+                )))
+                .child(muted(detail).flex_shrink_0()),
+        );
         root = root.child(scope_summary(("task-scope", ix), &t.include));
         root = root.child(buttons);
         if self.leave.as_ref() == Some(&t.name) {
@@ -332,47 +364,12 @@ impl Page {
             );
         }
 
-        let open = self.files_open.contains(&t.name);
-        root = root.child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new(("files-history-toggle", ix))
-                        .ghost()
-                        .small()
-                        .icon(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .label("文件和历史版本")
-                        .on_click(cx.listener({
-                            let name = t.name.clone();
-                            let open = !open;
-                            move |app, _, _, cx| {
-                                if open {
-                                    app.files.files_open.insert(name.clone());
-                                } else {
-                                    app.files.files_open.remove(&name);
-                                }
-                                cx.notify();
-                            }
-                        })),
-                )
-                .when(open, |d| {
-                    d.child(
-                        muted(format!(
-                            "{} 个文件版本 · {} 条历史",
-                            s.files.iter().filter(|h| h.task == t.name).count(),
-                            s.history.iter().filter(|h| h.task == t.name).count()
-                        ))
-                        .flex_1(),
-                    )
-                }),
-        );
         if open {
+            root = root.child(muted(format!(
+                "{} 个文件版本 · {} 条历史",
+                s.files.iter().filter(|h| h.task == t.name).count(),
+                s.history.iter().filter(|h| h.task == t.name).count()
+            )));
             let mut versions = v_flex()
                 .w_full()
                 .rounded_lg()
@@ -514,15 +511,8 @@ impl Page {
                         cx.notify();
                     })),
             )
-            .when(!s.scope.is_empty(), |d| {
-                d.child(
-                    muted(format!(
-                        "{} 个本机任务 · {} 个远端可加入",
-                        s.tasks.len(),
-                        s.available.len()
-                    ))
-                    .ml_auto(),
-                )
+            .when(!s.message.is_empty(), |d| {
+                d.child(muted(s.message.clone()).ml_auto())
             });
         let mut root = v_flex()
             .id("files-list")
@@ -532,9 +522,6 @@ impl Page {
             .overflow_y_scroll()
             .gap_3()
             .pb_3();
-        if !s.message.is_empty() {
-            root = root.child(muted(s.message.clone()));
-        }
         for e in [&s.action_error, &self.error] {
             if !e.is_empty() {
                 root = root.child(div().text_sm().text_color(rgb(DANGER)).child(e.clone()));
@@ -551,18 +538,6 @@ impl Page {
             }
             return layout.child(root).into_any_element();
         }
-        if !s.available.is_empty() {
-            root = root.child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(heading("其他设备的同步"))
-                    .child(muted(format!("{} 项", s.available.len()))),
-            );
-            for (ix, o) in s.available.iter().enumerate() {
-                root = root.child(self.offer(ix, o, cx));
-            }
-        }
         if !s.tasks.is_empty() {
             root = root.child(
                 h_flex()
@@ -574,7 +549,19 @@ impl Page {
             for (ix, t) in s.tasks.iter().enumerate() {
                 root = root.child(self.task(ix, t, s, cx));
             }
-        } else if s.available.is_empty() {
+        }
+        if !s.available.is_empty() {
+            root = root.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(heading("其他设备的同步"))
+                    .child(muted(format!("{} 项", s.available.len()))),
+            );
+            for (ix, o) in s.available.iter().enumerate() {
+                root = root.child(self.offer(ix, o, cx));
+            }
+        } else if s.tasks.is_empty() {
             root = root.child(
                 v_flex()
                     .items_center()

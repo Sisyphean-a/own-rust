@@ -432,130 +432,135 @@ impl Editor {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .gap_4()
-            .pb_4();
+            .gap_3()
+            .pb_2();
 
-        body = body.child(
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(
-                    Button::new("editor-back")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowLeft)
-                        .label("文件同步")
-                        .on_click(Self::close_on_click(cx)),
+        let header = h_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .child(
+                Button::new("editor-back")
+                    .ghost()
+                    .icon(IconName::ArrowLeft)
+                    .tooltip("返回同步任务")
+                    .on_click(Self::close_on_click(cx)),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
+                    .child(title),
+            )
+            .when(self.mode == Mode::Edit, |d| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .max_w(px(200.))
+                        .truncate()
+                        .child(self.task.name.clone()),
                 )
                 .child(
+                    muted(display(&self.task.root))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+            });
+        if self.mode != Mode::Edit {
+            let name_field = if self.mode == Mode::Create {
+                if let Some(input) = &self.name_input {
                     div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child(title),
-                ),
-        );
-
-        let name_field = if self.mode == Mode::Create {
-            if let Some(input) = &self.name_input {
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .max_w(px(360.))
-                    .child(Input::new(input))
+                        .flex_1()
+                        .min_w(px(180.))
+                        .max_w(px(360.))
+                        .child(Input::new(input))
+                } else {
+                    div().flex_1().child(muted("任务名称"))
+                }
             } else {
-                div().flex_1().child(muted("任务名称"))
-            }
-        } else {
-            let mut info = v_flex().flex_1().min_w_0().gap_1().child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
-                    .child(self.task.name.clone()),
-            );
-            if let Some(source) = &self.source {
-                info = info.child(muted(format!(
-                    "来自 {} · 远端 {} 个文件",
-                    source.device, source.count
-                )));
-            }
-            info
-        };
-        let root_text = if self.task.root.as_os_str().is_empty() {
-            muted("请选择本机文件夹")
-        } else {
-            div()
-                .text_sm()
-                .text_color(rgb(TEXT))
-                .child(display(&self.task.root))
-        };
-        let browse = if self.mode != Mode::Edit {
-            Some(
-                Button::new("editor-browse")
-                    .outline()
-                    .small()
-                    .label("浏览…")
-                    .icon(IconName::FolderOpen)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some(root) = pick()
-                            && let Some(editor) = app.files.editor.as_mut()
-                        {
-                            editor.task.root = root;
-                            editor.reload();
-                            editor.sync_filter_input(window, cx);
-                            cx.notify();
-                        }
-                    })),
-            )
-        } else {
-            None
-        };
-        let mut card_body = card()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(muted("任务名称").flex_shrink_0().w(px(64.)))
-                    .child(name_field),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(muted("本机目录").flex_shrink_0().w(px(64.)))
-                    .child(root_text.flex_1().min_w(px(140.)))
-                    .when_some(browse, |d, button| d.child(button)),
-            );
-        if self.mode == Mode::Join && !self.customize {
-            card_body = card_body
-                .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
-                .child(
+                let mut info = v_flex().flex_1().min_w_0().gap_1().child(
                     div()
-                        .text_sm()
+                        .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(TEXT))
-                        .child("沿用其他设备的同步范围"),
+                        .child(self.task.name.clone()),
                 );
-            card_body = card_body.child(scope_summary("editor-scope", &self.task.include));
-            card_body = card_body.child(
-                Button::new("editor-customize")
-                    .outline()
-                    .small()
-                    .label("调整本机范围…")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        if let Some(editor) = app.files.editor.as_mut() {
-                            editor.customize = true;
-                            editor.load("");
-                        }
+                if let Some(source) = &self.source {
+                    info = info.child(muted(format!(
+                        "来自 {} · 远端 {} 个文件",
+                        source.device, source.count
+                    )));
+                }
+                info
+            };
+            let root_text = if self.task.root.as_os_str().is_empty() {
+                muted("请选择本机文件夹")
+            } else {
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .child(display(&self.task.root))
+            };
+            let browse = Button::new("editor-browse")
+                .outline()
+                .small()
+                .label("浏览…")
+                .icon(IconName::FolderOpen)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    if let Some(root) = pick()
+                        && let Some(editor) = app.files.editor.as_mut()
+                    {
+                        editor.task.root = root;
+                        editor.reload();
+                        editor.sync_filter_input(window, cx);
                         cx.notify();
-                    })),
-            );
+                    }
+                }));
+            let mut card_body = card()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(muted("任务名称").flex_shrink_0().w(px(64.)))
+                        .child(name_field),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(muted("本机目录").flex_shrink_0().w(px(64.)))
+                        .child(root_text.flex_1().min_w(px(140.)))
+                        .child(browse),
+                );
+            if self.mode == Mode::Join && !self.customize {
+                card_body = card_body
+                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("沿用其他设备的同步范围"),
+                    );
+                card_body = card_body.child(scope_summary("editor-scope", &self.task.include));
+                card_body = card_body.child(
+                    Button::new("editor-customize")
+                        .outline()
+                        .small()
+                        .label("调整本机范围…")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if let Some(editor) = app.files.editor.as_mut() {
+                                editor.customize = true;
+                                editor.load("");
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body.child(card_body.flex_shrink_0());
         }
-        body = body.child(card_body);
 
         if self.customize {
             body = body.child(self.selection(cx));
@@ -633,11 +638,11 @@ impl Editor {
                     .child(s.action_error.clone()),
             );
         }
-        body = body.child(muted(if self.mode == Mode::Join {
-            "两端的修改和删除会同步。首次内容不同，会先显示差异。"
+        let consequence = if self.mode == Mode::Join {
+            "双向同步修改和删除，首次冲突会先询问。"
         } else {
-            "修改和删除会双向同步。取消勾选只停止同步，不删除文件。"
-        }));
+            "双向同步修改和删除。取消勾选不会删除文件。"
+        };
 
         let ready = !self.submitted
             && !duplicate
@@ -651,51 +656,59 @@ impl Editor {
             Mode::Join => "加入同步",
             Mode::Edit => "保存范围",
         };
-        body = body.child(
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .pt_1()
-                .child(
-                    Button::new("editor-submit")
-                        .primary()
-                        .label(label)
-                        .disabled(!ready)
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            let action = {
-                                let Some(editor) = app.files.editor.as_mut() else {
-                                    return;
-                                };
-                                if editor.mode == Mode::Create {
-                                    editor.task.name = editor.task.name.trim().to_string();
-                                    let trimmed = editor.task.name.clone();
-                                    if let Some(input) = &editor.name_input {
-                                        input.update(cx, |state, cx| {
-                                            state.set_value(trimmed, window, cx);
-                                        });
-                                    }
-                                }
-                                let task = editor.task.clone();
-                                editor.submitted = true;
-                                match editor.mode {
-                                    Mode::Create => Action::Create(task),
-                                    Mode::Join => Action::Join(task),
-                                    Mode::Edit => Action::Edit(task),
-                                }
+        let footer = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(muted(consequence).flex_1().min_w_0())
+            .child(
+                Button::new("editor-cancel")
+                    .outline()
+                    .label("取消")
+                    .on_click(Self::close_on_click(cx)),
+            )
+            .child(
+                Button::new("editor-submit")
+                    .primary()
+                    .label(label)
+                    .disabled(!ready)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        let action = {
+                            let Some(editor) = app.files.editor.as_mut() else {
+                                return;
                             };
-                            app.files_send(action);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("editor-cancel")
-                        .outline()
-                        .label("取消")
-                        .on_click(Self::close_on_click(cx)),
-                ),
-        );
-        body.into_any_element()
+                            if editor.mode == Mode::Create {
+                                editor.task.name = editor.task.name.trim().to_string();
+                                let trimmed = editor.task.name.clone();
+                                if let Some(input) = &editor.name_input {
+                                    input.update(cx, |state, cx| {
+                                        state.set_value(trimmed, window, cx);
+                                    });
+                                }
+                            }
+                            let task = editor.task.clone();
+                            editor.submitted = true;
+                            match editor.mode {
+                                Mode::Create => Action::Create(task),
+                                Mode::Join => Action::Join(task),
+                                Mode::Edit => Action::Edit(task),
+                            }
+                        };
+                        app.files_send(action);
+                        cx.notify();
+                    })),
+            );
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(header)
+            .child(body)
+            .child(footer)
+            .into_any_element()
     }
 
     fn selection(&self, cx: &mut Context<GuiApp>) -> AnyElement {
@@ -704,7 +717,7 @@ impl Editor {
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(TEXT))
-                .child("同步内容"),
+                .child("同步范围"),
         );
         if let Some(input) = &self.filter_input {
             bar = bar.child(div().w(px(195.)).child(Input::new(input).small()));
@@ -805,10 +818,10 @@ impl Editor {
         }
         let panel = v_flex()
             .w_full()
-            .flex_shrink_0()
-            .gap_2()
-            .p_3()
-            .rounded_xl()
+            .flex_1()
+            .min_h(px(112.))
+            .p_2()
+            .rounded_lg()
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
@@ -816,7 +829,8 @@ impl Editor {
                 div()
                     .id("tree-scroll")
                     .w_full()
-                    .h(px(300.))
+                    .flex_1()
+                    .min_h_0()
                     .overflow_scroll()
                     .child(lines),
             );
@@ -841,10 +855,12 @@ impl Editor {
         }
         v_flex()
             .w_full()
+            .flex_1()
+            .min_h(px(204.))
             .gap_2()
-            .child(bar)
+            .child(bar.flex_shrink_0())
             .child(panel)
-            .child(summary)
+            .child(summary.flex_shrink_0())
             .into_any_element()
     }
 }
