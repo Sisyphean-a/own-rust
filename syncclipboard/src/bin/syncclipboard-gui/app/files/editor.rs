@@ -6,7 +6,7 @@ use std::{
 };
 use syncclipboard::client::file_sync::{Offer, SelectionInfo, Status, browse, sensitive};
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Create,
     Join,
@@ -17,6 +17,8 @@ struct Tree {
     children: BTreeMap<String, Vec<String>>,
     expanded: BTreeSet<String>,
     selected: BTreeSet<String>,
+    filter: String,
+    only_selected: bool,
 }
 impl Tree {
     fn contains(&self, path: &str) -> bool {
@@ -60,13 +62,24 @@ impl Tree {
             let dir = path.ends_with('/');
             let open = self.expanded.contains(path);
             let mut selected = self.contains(path);
+            let partial = !selected && self.partial(path);
+            if self.only_selected && !selected && !partial {
+                continue;
+            }
+            if depth == 0
+                && !self.filter.is_empty()
+                && !path.to_lowercase().contains(&self.filter.to_lowercase())
+            {
+                continue;
+            }
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 20.);
                 if dir {
                     if ui
                         .add_sized(
                             [22., 22.],
-                            egui::Button::new(if open { "−" } else { "+" }).frame(false),
+                            egui::Button::new(if open { "−" } else { "+" })
+                                .frame_when_inactive(false),
                         )
                         .clicked()
                     {
@@ -75,8 +88,12 @@ impl Tree {
                 } else {
                     ui.add_space(22.);
                 }
-                let name = path[parent.len()..].trim_end_matches('/');
-                let partial = !selected && self.partial(path);
+                let name = egui::RichText::new(&path[parent.len()..]);
+                let name = if dir {
+                    name.color(egui::Color32::from_rgb(138, 192, 250))
+                } else {
+                    name
+                };
                 if ui
                     .add(egui::Checkbox::new(&mut selected, name).indeterminate(partial))
                     .changed()
@@ -86,7 +103,7 @@ impl Tree {
                 if sensitive(path) {
                     ui.colored_label(WARNING, "可能敏感");
                 } else if dir && selected {
-                    ui.weak("含以后新增的文件");
+                    ui.weak("含新增文件");
                 }
             });
             if open {
@@ -106,6 +123,9 @@ pub(super) struct Editor {
     warning_accepted: bool,
     error: String,
     submitted: bool,
+    source: Option<Offer>,
+    quick: bool,
+    customize: bool,
 }
 impl Editor {
     pub(super) fn create(root: PathBuf) -> Self {
@@ -123,15 +143,24 @@ impl Editor {
             },
         )
     }
-    pub(super) fn join(o: &Offer) -> Self {
-        Self::new(
+    pub(super) fn join(o: &Offer, root: PathBuf, quick: bool) -> Self {
+        let mut editor = Self::new(
             Mode::Join,
             Task {
                 name: o.name.clone(),
-                root: o.suggested.clone().unwrap_or_default(),
+                root,
                 include: o.include.clone(),
             },
-        )
+        );
+        editor.source = Some(o.clone());
+        editor.quick = quick;
+        editor
+    }
+    pub(super) fn custom(o: &Offer, root: PathBuf) -> Self {
+        let mut editor = Self::join(o, root, false);
+        editor.customize = true;
+        editor.load("");
+        editor
     }
     pub(super) fn edit(t: &Task) -> Self {
         Self::new(Mode::Edit, t.clone())
@@ -146,6 +175,9 @@ impl Editor {
             error: String::new(),
             warning_accepted: false,
             submitted: false,
+            source: None,
+            quick: false,
+            customize: mode != Mode::Join,
         };
         edit.reload();
         edit
@@ -182,7 +214,7 @@ impl Editor {
         self.info = None;
         self.result = None;
         self.error.clear();
-        if !self.task.root.as_os_str().is_empty() && self.load("") {
+        if !self.task.root.as_os_str().is_empty() && (!self.customize || self.load("")) {
             self.preview();
         }
     }
@@ -196,6 +228,82 @@ impl Editor {
         self.result = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(task.selection_info());
+        });
+    }
+    fn selection(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            subheading(ui, "同步内容");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.tree.filter)
+                    .hint_text("筛选顶层文件或目录")
+                    .desired_width(165.),
+            );
+            ui.toggle_value(&mut self.tree.only_selected, "仅看已选");
+            if !self.tree.filter.is_empty() && ui.add(quiet_button("清除筛选")).clicked() {
+                self.tree.filter.clear();
+            }
+            if self.tree.filter.is_empty()
+                && !self.tree.only_selected
+                && ui.add(quiet_button("全选当前项")).clicked()
+                && let Some(items) = self.tree.children.get("")
+            {
+                self.tree.selected = items.iter().cloned().collect();
+                self.preview();
+            }
+            if !self.tree.selected.is_empty() && ui.add(quiet_button("清空选择")).clicked() {
+                self.tree.selected.clear();
+                self.preview();
+            }
+            if let Some(source) = &self.source
+                && ui.button("恢复对方选择").clicked()
+            {
+                self.task.include = source.include.clone();
+                self.customize = false;
+                self.reload();
+            }
+        });
+        if !self.customize {
+            return;
+        }
+        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 158.).max(160.);
+        section().inner_margin(9).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 23.;
+            ui.spacing_mut().item_spacing = egui::vec2(5., 4.);
+            egui::ScrollArea::both()
+                .id_salt(("tree", &self.tree.filter, self.tree.only_selected))
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some((path, on)) = self.tree.rows(ui, "", 0) {
+                        if let Some(on) = on {
+                            self.tree.toggle(&path, on);
+                            self.preview();
+                        } else if !self.tree.expanded.remove(&path)
+                            && (self.tree.children.contains_key(&path) || self.load(&path))
+                        {
+                            self.tree.expanded.insert(path);
+                        }
+                    }
+                    if self.tree.only_selected && self.tree.selected.is_empty() {
+                        ui.weak("还没有选择内容。关闭「仅看已选」后勾选文件。");
+                    } else if self.tree.children.get("").is_some_and(|v| {
+                        v.iter()
+                            .all(|n| !n.to_lowercase().contains(&self.tree.filter.to_lowercase()))
+                    }) {
+                        ui.weak("没有匹配项");
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if self.task.include.is_empty() {
+                ui.weak("勾选文件或目录。选中目录后，新增文件也会同步。");
+            } else if let Some(info) = &self.info {
+                ui.colored_label(SUCCESS, format!("已选 {} 项", self.task.include.len()));
+                ui.weak(format!("本机 {} 个文件 · {}", info.count, size(info.bytes)));
+            } else if self.result.is_some() {
+                ui.spinner();
+            }
         });
     }
     pub(super) fn show(
@@ -221,9 +329,55 @@ impl Editor {
                 return ui.button("返回任务列表").clicked();
             }
         }
+        if let Some(rx) = &self.result {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.result = None;
+                    match result {
+                        Ok(info) => self.info = Some(info),
+                        Err(e) => self.error = format!("{e:#}"),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.result = None;
+                    self.error = "无法完成文件统计".into();
+                }
+                _ => {}
+            }
+        }
+        if let Some(source) = &self.source
+            && !s
+                .available
+                .iter()
+                .any(|o| o.name == source.name && o.include == source.include)
+        {
+            ui.colored_label(WARNING, "其他设备的同步范围已变化，请返回查看最新内容。");
+            return ui.button("返回任务列表").clicked();
+        }
+        if self.quick {
+            if self.result.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在检查本机文件…");
+                });
+                return ui.button("取消").clicked();
+            }
+            self.quick = false;
+            if self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.sensitive.is_empty())
+                && self.error.is_empty()
+                && !self.task.include.is_empty()
+            {
+                *action = Some(Action::Join(self.task.clone()));
+                self.submitted = true;
+                return false;
+            }
+        }
         let mut close = false;
         ui.horizontal(|ui| {
-            if ui.button("返回").clicked() {
+            if ui.add(quiet_button("‹  文件同步")).clicked() {
                 close = true;
             }
             ui.heading(match self.mode {
@@ -241,6 +395,12 @@ impl Editor {
                     ui.text_edit_singleline(&mut self.task.name);
                 } else {
                     ui.strong(&self.task.name);
+                    if let Some(source) = &self.source {
+                        ui.weak(format!(
+                            "来自 {}   ·   远端 {} 个文件",
+                            source.device, source.count
+                        ));
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -258,81 +418,27 @@ impl Editor {
                     self.reload();
                 }
             });
-            if self.mode == Mode::Join {
-                ui.label("首次同步遇到不同内容时，会显示差异供你选择。");
-                ui.label(format!("即将同步：{}", self.task.include.join("  ·  ")));
+            if self.mode == Mode::Join && !self.customize {
+                ui.separator();
+                subheading(ui, "沿用其他设备的同步范围");
+                scope_summary(ui, &self.task.include);
+                if ui.add(quiet_button("调整本机范围…")).clicked() {
+                    self.customize = true;
+                    self.load("");
+                }
             }
         });
         ui.add_space(8.);
-        let all = self
-            .tree
-            .children
-            .get("")
-            .is_some_and(|v| !v.is_empty() && v.iter().all(|p| self.tree.contains(p)));
-        ui.horizontal(|ui| {
-            ui.strong("同步内容");
-            if !self.task.root.as_os_str().is_empty()
-                && ui
-                    .small_button(if all {
-                        "取消全选"
-                    } else {
-                        "全选当前项"
-                    })
-                    .clicked()
-            {
-                self.tree.selected.clear();
-                if !all && let Some(items) = self.tree.children.get("") {
-                    self.tree.selected.extend(items.iter().cloned());
-                }
-                self.preview();
-            }
-            if let Some(info) = &self.info {
-                ui.weak(format!(
-                    "本机已选 {} 个文件 · {}",
-                    info.count,
-                    size(info.bytes)
-                ));
-            } else if self.result.is_some() {
-                ui.spinner();
-            }
-        });
-        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 155.).max(130.);
-        section().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            egui::ScrollArea::both()
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some((path, on)) = self.tree.rows(ui, "", 0) {
-                        if let Some(on) = on {
-                            self.tree.toggle(&path, on);
-                            self.preview();
-                        } else if !self.tree.expanded.remove(&path)
-                            && (self.tree.children.contains_key(&path) || self.load(&path))
-                        {
-                            self.tree.expanded.insert(path);
-                        }
-                    }
-                    if self.tree.children.get("").is_some_and(Vec::is_empty) {
-                        ui.weak("这里还没有可选文件");
-                    }
-                });
-        });
-        if let Some(rx) = &self.result {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.result = None;
-                    match result {
-                        Ok(info) => self.info = Some(info),
-                        Err(e) => self.error = format!("{e:#}"),
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.result = None;
-                    self.error = "无法完成文件统计".into();
-                }
-                _ => {}
-            }
+        if self.customize {
+            self.selection(ui);
+        } else if self.result.is_some() {
+            ui.spinner();
+        } else if let Some(info) = &self.info {
+            ui.label(format!(
+                "本机已有 {} 个文件 · {}，缺少的文件将自动下载。",
+                info.count,
+                size(info.bytes)
+            ));
         }
         let sensitive = self.info.as_ref().is_some_and(|i| !i.sensitive.is_empty());
         if sensitive && let Some(info) = &self.info {
@@ -358,7 +464,11 @@ impl Editor {
         if !s.action_error.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &s.action_error);
         }
-        ui.weak("所选文件的修改和删除会双向同步。取消勾选只停止同步，不删除文件。");
+        if self.mode == Mode::Join {
+            ui.weak("两端的修改和删除会同步。首次内容不同，会先显示差异。");
+        } else {
+            ui.weak("修改和删除会双向同步。取消勾选只停止同步，不删除文件。");
+        }
         let ready = !self.submitted
             && !duplicate
             && self.info.is_some()
@@ -373,7 +483,9 @@ impl Editor {
                 Mode::Edit => "保存范围",
             };
             if ui.add_enabled(ready, primary(label)).clicked() {
-                self.task.name = self.task.name.trim().into();
+                if self.mode == Mode::Create {
+                    self.task.name = self.task.name.trim().into();
+                }
                 let t = self.task.clone();
                 *action = Some(match self.mode {
                     Mode::Create => Action::Create(t),
@@ -392,6 +504,41 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_join_uses_remote_scope_even_in_an_empty_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let offer = Offer {
+            name: "配置".into(),
+            device: "办公".into(),
+            count: 2,
+            suggested: Some(root.clone()),
+            include: vec!["rules.md".into(), "skills/".into()],
+        };
+        let mut status = Status {
+            available: vec![offer.clone()],
+            ..Default::default()
+        };
+        let drive = |offer: &Offer, status: &Status| {
+            let mut editor = Editor::join(offer, root.clone(), true);
+            let result = editor.result.take().unwrap().recv().unwrap().unwrap();
+            editor.info = Some(result);
+            let mut action = None;
+            egui::__run_test_ui(|ui| {
+                editor.show(ui, status, &mut action);
+            });
+            action
+        };
+        let Some(Action::Join(task)) = drive(&offer, &status) else {
+            panic!("本机为空不应要求重复选择")
+        };
+        assert_eq!(task.include, offer.include);
+        assert_eq!(task.root, root);
+        status.available[0].include = vec!["auth.json".into()];
+        assert!(drive(&offer, &status).is_none());
+        assert!(drive(&status.available[0], &status).is_none());
+    }
+
     #[test]
     fn removing_one_leaf_preserves_sibling_subtrees() {
         let mut tree = Tree::default();

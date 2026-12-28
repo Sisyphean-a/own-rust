@@ -1,6 +1,6 @@
 mod editor;
 use super::desktop::DesktopSession;
-use crate::theme::{WARNING, primary, section};
+use crate::theme::{MUTED, SUCCESS, WARNING, primary, quiet_button, section, subheading};
 use editor::Editor;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ fn size(bytes: u64) -> String {
 use eframe::egui;
 use syncclipboard::client::{
     desktop::DesktopAction,
-    file_sync::{Action, Conflict, Task},
+    file_sync::{Action, Conflict, Offer, Task},
 };
 
 #[derive(Default)]
@@ -44,7 +44,104 @@ fn send(desktop: &mut DesktopSession, action: Action) {
         action,
     ));
 }
+fn scope_summary(ui: &mut egui::Ui, paths: &[String]) {
+    egui::ScrollArea::vertical()
+        .id_salt("selection")
+        .max_height(110.)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
+                for path in paths {
+                    let folder = path.ends_with('/');
+                    let color = if folder {
+                        egui::Color32::from_rgb(125, 185, 255)
+                    } else {
+                        crate::theme::TEXT
+                    };
+                    egui::Frame::new()
+                        .fill(color.gamma_multiply(0.12))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .corner_radius(5)
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(path).color(color).size(13.));
+                        });
+                }
+            });
+        });
+}
+fn title(ui: &mut egui::Ui, name: &str, detail: String) {
+    ui.horizontal_wrapped(|ui| {
+        let (icon, _) = ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::hover());
+        let painter = ui.painter();
+        let blue = egui::Color32::from_rgb(113, 175, 255);
+        painter.rect_filled(icon, 8., blue.gamma_multiply(0.14));
+        let origin = icon.min + egui::vec2(6., 8.);
+        painter.rect_filled(
+            egui::Rect::from_min_size(origin, egui::vec2(9., 7.)),
+            2.,
+            blue,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(origin + egui::vec2(0., 3.), egui::vec2(20., 13.)),
+            2.,
+            blue,
+        );
+        ui.label(egui::RichText::new(name).size(18.).strong());
+        ui.colored_label(MUTED, detail);
+    });
+}
 impl Page {
+    fn offer(&mut self, ui: &mut egui::Ui, o: &Offer) {
+        section().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            title(
+                ui,
+                &o.name,
+                format!(
+                    "来自 {}   ·   {} 个同步项   ·   远端 {} 个文件",
+                    o.device,
+                    o.include.len(),
+                    o.count
+                ),
+            );
+            ui.add_space(4.);
+            scope_summary(ui, &o.include);
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(root) = &o.suggested {
+                    ui.colored_label(SUCCESS, "已匹配本机目录");
+                    ui.label(display(root));
+                } else {
+                    ui.weak("只需选择本机存放位置，无需重新勾选。");
+                }
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if let Some(root) = &o.suggested
+                    && ui.add(primary("加入同步")).clicked()
+                {
+                    self.editor = Some(Editor::join(o, root.clone(), true));
+                }
+                let choose = if o.suggested.is_none() {
+                    primary("选择本机目录…")
+                } else {
+                    quiet_button("更换目录…")
+                };
+                if ui.add(choose).clicked()
+                    && let Some(root) = pick()
+                {
+                    self.editor = Some(Editor::join(o, root, false));
+                }
+                if o.suggested.is_some()
+                    && ui.add(quiet_button("调整范围")).clicked()
+                    && let Some(root) = &o.suggested
+                {
+                    self.editor = Some(Editor::custom(o, root.clone()));
+                }
+                ui.weak("目录包含新增文件，修改和删除双向同步。首次内容不同会先询问。");
+            });
+        });
+    }
     fn task(
         &mut self,
         ui: &mut egui::Ui,
@@ -54,13 +151,17 @@ impl Page {
     ) {
         section().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&t.name);
-                if let Some((count, bytes)) = s.totals.get(&t.name) {
-                    ui.weak(format!("{count} 个文件 · {}", size(*bytes)));
-                }
-            });
+            title(
+                ui,
+                &t.name,
+                s.totals
+                    .get(&t.name)
+                    .map(|(count, bytes)| format!("{count} 个文件   ·   {}", size(*bytes)))
+                    .unwrap_or_default(),
+            );
             ui.label(display(&t.root));
+            scope_summary(ui, &t.include);
+            ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("打开目录").clicked() {
                     let command = if cfg!(windows) {
@@ -80,7 +181,7 @@ impl Page {
                 if ui.button("管理文件").clicked() {
                     self.editor = Some(Editor::edit(t));
                 }
-                if ui.button("停止同步…").clicked() {
+                if ui.add(quiet_button("停止同步…")).clicked() {
                     self.leave = Some(t.name.clone());
                 }
             });
@@ -166,11 +267,13 @@ impl Page {
                     {
                         self.editor = Some(Editor::create(root));
                     }
-                    if ui.button("刷新").clicked() {
+                    if ui.add(quiet_button("刷新")).clicked() {
                         action = Some(Action::Refresh);
                     }
                 });
-                ui.weak(&s.message);
+                if !s.message.is_empty() {
+                    ui.colored_label(MUTED, &s.message);
+                }
                 for e in [&s.action_error, &self.error] {
                     if !e.is_empty() {
                         ui.colored_label(ui.visuals().error_fg_color, e);
@@ -179,33 +282,38 @@ impl Page {
                 if s.scope.is_empty() {
                     return;
                 }
-                ui.add_space(12.);
-                ui.strong("本机同步");
-                if s.tasks.is_empty() {
-                    ui.weak("还没有同步文件夹。选择文件夹并勾选文件，或加入其他设备的任务。");
-                }
-                for t in &s.tasks {
-                    ui.push_id(&t.name, |ui| self.task(ui, t, s, &mut action));
-                    ui.add_space(6.);
-                }
                 if !s.available.is_empty() {
-                    ui.add_space(10.);
-                    ui.strong("其他设备的同步");
-                    for offer in &s.available {
-                        section().show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(&offer.name);
-                                ui.weak(format!("来自 {} · {} 个文件", offer.device, offer.count));
-                                if ui.button("加入同步").clicked() {
-                                    self.editor = Some(Editor::join(offer));
-                                }
-                            });
-                            if let Some(root) = &offer.suggested {
-                                ui.weak(format!("已找到本机目录：{}", display(root)));
-                            }
-                        });
+                    ui.add_space(12.);
+                    subheading(ui, "其他设备的同步");
+                    for o in &s.available {
+                        ui.push_id(("offer", &o.name), |ui| self.offer(ui, o));
+                        ui.add_space(6.);
                     }
+                }
+                if !s.tasks.is_empty() {
+                    ui.add_space(12.);
+                    subheading(ui, "本机同步");
+                    for t in &s.tasks {
+                        ui.push_id(&t.name, |ui| self.task(ui, t, s, &mut action));
+                        ui.add_space(6.);
+                    }
+                } else if s.available.is_empty() {
+                    ui.add_space(20.);
+                    section().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(20.);
+                            ui.heading("选择一个文件夹，开始同步");
+                            ui.weak("只在第一台电脑勾选文件，其他设备会在这里自动发现任务。");
+                            ui.add_space(10.);
+                            if ui.add(primary("选择文件夹…")).clicked()
+                                && let Some(root) = pick()
+                            {
+                                self.editor = Some(Editor::create(root));
+                            }
+                            ui.add_space(20.);
+                        });
+                    });
                 }
             });
         }
