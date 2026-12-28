@@ -81,6 +81,7 @@ impl SyncEngine {
             return self.flush_dirty_history().await;
         }
         let remote = self.client.get_all_history().await?;
+        let mut changes = crate::client::history::HistoryChanges::default();
         for dto in &remote {
             if dto.is_deleted
                 && let Some(local) = self.history.get(dto.profile_type, &dto.hash)?
@@ -88,11 +89,14 @@ impl SyncEngine {
             {
                 self.history.delete_local_data(&local)?;
             }
-            let _ = self.history.upsert_remote(dto)?;
+            self.history.merge_remote(dto, &mut changes)?;
         }
         let pushed = self.flush_dirty_history().await?;
         self.emit(EngineEvent::HistorySynced {
-            records: remote.len() + pushed,
+            checked: remote.len(),
+            added: changes.added,
+            updated: changes.updated,
+            processed_local: pushed,
         });
         Ok(remote.len())
     }

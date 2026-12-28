@@ -4,6 +4,7 @@ mod merge;
 mod query;
 mod record;
 
+pub(crate) use merge::HistoryChanges;
 pub use record::LocalRecord;
 
 use std::path::{Path, PathBuf};
@@ -254,7 +255,10 @@ mod tests {
             version: 1,
             ..Default::default()
         };
-        store.upsert_remote(&dto).unwrap();
+        let mut changes = HistoryChanges::default();
+        store.merge_remote(&dto, &mut changes).unwrap();
+        store.merge_remote(&dto, &mut changes).unwrap();
+        assert_eq!((changes.added, changes.updated), (1, 0));
         let record = store
             .get(ProfileType::Text, &"a".repeat(64))
             .unwrap()
@@ -265,7 +269,8 @@ mod tests {
         dto.text = "new".into();
         dto.version = 2;
         dto.last_modified = Timestamp::utc_now();
-        store.upsert_remote(&dto).unwrap();
+        store.merge_remote(&dto, &mut changes).unwrap();
+        assert_eq!((changes.added, changes.updated), (1, 1));
         let record = store
             .get(ProfileType::Text, &"a".repeat(64))
             .unwrap()

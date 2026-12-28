@@ -50,15 +50,15 @@ impl Content {
         self.copied = None;
     }
 
-    pub(super) fn image(
+    pub(super) fn thumbnail(
         &mut self,
         record: &LocalRecord,
         dir: &Path,
-        detail: bool,
         window: &mut Window,
         cx: &mut Context<GuiApp>,
     ) -> AnyElement {
-        let mut container = div()
+        let container = div()
+            .size_full()
             .flex()
             .items_center()
             .justify_center()
@@ -67,14 +67,6 @@ impl Content {
             .bg(rgb(CANVAS))
             .border_1()
             .border_color(rgb(LINE));
-        container = if detail {
-            container
-                .w_full()
-                .h((window.viewport_size().height * 0.55).min(px(480.)))
-        } else {
-            container.size_full()
-        };
-
         let existing = self.images.get(&record.hash).map(|result| match result {
             Ok(image) => Ok(image.clone()),
             Err(error) => Err(format!("{error:#}")),
@@ -87,25 +79,17 @@ impl Content {
                             .size_full()
                             .object_fit(gpui::ObjectFit::Contain),
                     );
-                    if detail {
-                        return tile.into_any_element();
-                    }
                     let record = record.clone();
                     let dir = dir.to_path_buf();
                     tile.id(("image-preview", record.id as u64))
                         .tooltip(move |window, cx| {
                             let profile = record.to_profile(&dir);
-                            cx.new(|cx| HoverImage::new(image.clone(), profile, window, cx))
+                            cx.new(|cx| ImagePreview::new(Some(image.clone()), profile, window, cx))
                                 .into()
                         })
                         .into_any_element()
                 }
                 Err(message) => {
-                    let label = if detail {
-                        "无法预览本机图片"
-                    } else {
-                        "无预览"
-                    };
                     let tip = SharedString::from(message);
                     container
                         .id(SharedString::from(format!(
@@ -119,7 +103,7 @@ impl Content {
                                 .text_center()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
-                                .child(label),
+                                .child("无预览"),
                         )
                         .into_any_element()
                 }
@@ -134,11 +118,7 @@ impl Content {
                         .text_center()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child(if detail {
-                            "本机暂无原图"
-                        } else {
-                            "图片"
-                        }),
+                        .child("图片"),
                 )
                 .into_any_element();
         }
@@ -149,9 +129,9 @@ impl Content {
             self.loading = Some(hash.clone());
             let task = cx.spawn_in(window, async move |view, cx| {
                 let result = cx
-                    .background_spawn(
-                        async move { profile.and_then(|p| decode_preview(p, 720, 360)) },
-                    )
+                    .background_spawn(async move {
+                        profile.and_then(|p| decode_preview(p, Some((720, 360))))
+                    })
                     .await;
                 let _ = view.update(cx, |app, cx| {
                     app.history.content.finish_image(hash, result);
@@ -171,13 +151,6 @@ impl Content {
                     .child("加载中…"),
             )
             .into_any_element()
-    }
-
-    pub(super) fn image_error(&self, record: &LocalRecord) -> Option<String> {
-        match self.images.get(&record.hash) {
-            Some(Err(error)) => Some(format!("{error:#}")),
-            _ => None,
-        }
     }
 
     fn finish_image(&mut self, hash: String, result: Result<Arc<RenderImage>>) {
@@ -318,31 +291,62 @@ impl Content {
     }
 }
 
-// 浮层由 GPUI 随悬停创建和释放；大图只属于当前浮层，不进入整页缩略图缓存。
-struct HoverImage {
-    image: Arc<RenderImage>,
-    error: Option<String>,
+pub(super) fn detail_image(
+    record: &LocalRecord,
+    dir: &Path,
+    window: &mut Window,
+    cx: &mut Context<GuiApp>,
+) -> AnyElement {
+    if !has_source(record) {
+        return div()
+            .text_color(rgb(MUTED))
+            .child("本机暂无原图")
+            .into_any_element();
+    }
+    window
+        .use_keyed_state(("history-original", record.id as u64), cx, |window, cx| {
+            ImagePreview::new(None, record.to_profile(dir), window, cx)
+        })
+        .into_any_element()
 }
 
-impl HoverImage {
+// 大图仅随当前详情或浮层存活，不进入整页缩略图缓存。
+struct ImagePreview {
+    image: Option<Arc<RenderImage>>,
+    error: Option<String>,
+    mode: ViewMode,
+}
+
+enum ViewMode {
+    Hover,
+    Fit,
+    Actual(gpui::ScrollHandle),
+}
+
+impl ImagePreview {
     fn new(
-        image: Arc<RenderImage>,
+        thumbnail: Option<Arc<RenderImage>>,
         profile: Result<Profile>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let scale = window.scale_factor();
-        let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) * scale) as u32;
-        let height = (f32::from(viewport.height) * scale) as u32;
+        // 悬停按屏幕物理像素解码，详情保留原始像素，切换 1:1 不需重读文件。
+        let bounds = thumbnail.as_ref().map(|_| {
+            let scale = window.scale_factor();
+            let viewport = window.viewport_size();
+            (
+                (f32::from(viewport.width) * scale) as u32,
+                (f32::from(viewport.height) * scale) as u32,
+            )
+        });
         cx.spawn(async move |view, cx| {
             let result = cx
-                .background_spawn(async move { decode_preview(profile?, width, height) })
+                .background_spawn(async move { decode_preview(profile?, bounds) })
                 .await;
             let _ = view.update(cx, |preview, cx| {
                 match result {
                     Ok(image) => {
-                        preview.image = image.clone();
+                        preview.image = Some(image.clone());
                         cx.on_release(move |_, cx| cx.defer(move |cx| cx.drop_image(image, None)))
                             .detach();
                     }
@@ -352,14 +356,105 @@ impl HoverImage {
             });
         })
         .detach();
-        Self { image, error: None }
+        Self {
+            mode: if thumbnail.is_some() {
+                ViewMode::Hover
+            } else {
+                ViewMode::Fit
+            },
+            image: thumbnail,
+            error: None,
+        }
     }
 }
 
-impl gpui::Render for HoverImage {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl gpui::Render for ImagePreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let size = self.image.size(0);
+        let Some(image) = self.image.clone() else {
+            return if let Some(error) = &self.error {
+                div().text_color(rgb(DANGER)).child(error.clone())
+            } else {
+                div().text_color(rgb(MUTED)).child("正在读取原图…")
+            };
+        };
+        let size = image.size(0);
+        if !matches!(self.mode, ViewMode::Hover) {
+            let actual = matches!(self.mode, ViewMode::Actual(_));
+            let mut frame = div()
+                .w_full()
+                .h((viewport.height - px(352.)).max(px(180.)))
+                .rounded_md()
+                .bg(rgb(CANVAS))
+                .border_1()
+                .border_color(rgb(LINE))
+                .overflow_hidden();
+            frame = if let ViewMode::Actual(scroll) = &self.mode {
+                use gpui_component::scroll::ScrollableElement as _;
+                // GPUI 布局用逻辑像素，1:1 必须按当前屏幕缩放换算。
+                let scale = window.scale_factor();
+                let width = px(size.width.0 as f32 / scale);
+                let height = px(size.height.0 as f32 / scale);
+                frame
+                    .relative()
+                    .child(
+                        div()
+                            .id("original-scroll")
+                            .size_full()
+                            .overflow_scroll()
+                            .track_scroll(scroll)
+                            .child(
+                                h_flex()
+                                    .size_full()
+                                    .min_w(width)
+                                    .min_h(height)
+                                    .justify_center()
+                                    .child(img(image).flex_shrink_0().w(width).h(height)),
+                            ),
+                    )
+                    .scrollbar(scroll, gpui_component::scroll::ScrollbarAxis::Both)
+            } else {
+                frame.flex().items_center().justify_center().child(
+                    img(image)
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+            };
+            return gpui_component::v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .text_sm()
+                                .child(format!("{} × {} 像素", size.width.0, size.height.0)),
+                        )
+                        .child(
+                            Button::new("image-zoom")
+                                .small()
+                                .outline()
+                                .label(if actual {
+                                    "适应窗口"
+                                } else {
+                                    "原始大小 (1:1)"
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.mode = if matches!(view.mode, ViewMode::Actual(_)) {
+                                        ViewMode::Fit
+                                    } else {
+                                        ViewMode::Actual(gpui::ScrollHandle::new())
+                                    };
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(frame);
+        }
         let width = size.width.0 as f32;
         let height = size.height.0 as f32;
         // 为缩略图留出空间；靠近窗口底部时由 GPUI 将浮层上移。
@@ -376,7 +471,7 @@ impl gpui::Render for HoverImage {
                 .border_color(rgb(LINE))
                 .bg(rgb(CANVAS))
                 .child(
-                    img(self.image.clone())
+                    img(image)
                         .w(px(width * ratio))
                         .h(px(height * ratio))
                         .object_fit(gpui::ObjectFit::Contain),
@@ -388,7 +483,7 @@ impl gpui::Render for HoverImage {
     }
 }
 
-fn decode_preview(profile: Profile, max_width: u32, max_height: u32) -> Result<Arc<RenderImage>> {
+fn decode_preview(profile: Profile, bounds: Option<(u32, u32)>) -> Result<Arc<RenderImage>> {
     let Profile::Image(image) = profile else {
         anyhow::bail!("不是图片记录");
     };
@@ -401,7 +496,9 @@ fn decode_preview(profile: Profile, max_width: u32, max_height: u32) -> Result<A
         "图片超过本地预览尺寸限制"
     );
     let decoded = image::DynamicImage::from_decoder(decoder)?;
-    let mut rgba = if width > max_width || height > max_height {
+    let mut rgba = if let Some((max_width, max_height)) = bounds
+        && (width > max_width || height > max_height)
+    {
         decoded.thumbnail(max_width, max_height)
     } else {
         decoded

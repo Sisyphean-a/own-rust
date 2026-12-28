@@ -105,6 +105,7 @@ impl SyncEngine {
         self.emit(EngineEvent::Downloaded {
             profile_id,
             profile_type: dto.profile_type,
+            amount: super::transfer_amount(&profile),
         });
         Ok(true)
     }

@@ -588,7 +588,7 @@ impl GuiApp {
     ) -> AnyElement {
         let record_id = record.id;
         let media = if record.profile_type == ProfileType::Image && !record.is_deleted {
-            let thumbnail = content.image(record, dir, false, window, cx);
+            let thumbnail = content.thumbnail(record, dir, window, cx);
             div()
                 .id(("history-thumb", record.id as u64))
                 .w(px(64.0))
@@ -831,16 +831,7 @@ impl GuiApp {
                 );
         } else {
             if record.profile_type == ProfileType::Image && !record.is_deleted {
-                body = body.child(self.history.content.image(&record, &dir, true, window, cx));
-                if let Some(error) = self.history.content.image_error(&record) {
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(rgb(DANGER))
-                            .child(error),
-                    );
-                }
+                body = body.child(content::detail_image(&record, &dir, window, cx));
             }
             if !record.text.is_empty() {
                 body = body.child(

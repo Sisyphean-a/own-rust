@@ -26,8 +26,22 @@ fn remote_is_unchanged(existing: &LocalRecord, dto: &HistoryRecordDto) -> bool {
         && existing.is_deleted == dto.is_deleted
 }
 
+#[derive(Default)]
+pub(crate) struct HistoryChanges {
+    pub added: usize,
+    pub updated: usize,
+}
+
 impl ClientHistoryStore {
     pub fn upsert_remote(&self, dto: &HistoryRecordDto) -> Result<Option<LocalRecord>> {
+        self.merge_remote(dto, &mut HistoryChanges::default())
+    }
+
+    pub(crate) fn merge_remote(
+        &self,
+        dto: &HistoryRecordDto,
+        changes: &mut HistoryChanges,
+    ) -> Result<Option<LocalRecord>> {
         let existing = self.get(dto.profile_type, &dto.hash)?;
         let Some(existing) = existing else {
             let record = LocalRecord {
@@ -50,7 +64,12 @@ impl ClientHistoryStore {
                 is_deleted: dto.is_deleted,
                 dirty: false,
             };
-            return Ok(Some(self.insert_or_replace(&record)?));
+            let inserted = self.insert_or_replace(&record)?;
+            // 首次收到的删除标记不是用户能看到的新增记录。
+            if !dto.is_deleted {
+                changes.added += 1;
+            }
+            return Ok(Some(inserted));
         };
 
         if existing.dirty {
@@ -82,7 +101,9 @@ impl ClientHistoryStore {
         record.title = dto.title.clone();
         record.version = dto.version;
         record.is_deleted = dto.is_deleted;
-        Ok(Some(self.insert_or_replace(&record)?))
+        let updated = self.insert_or_replace(&record)?;
+        changes.updated += 1;
+        Ok(Some(updated))
     }
 
     /// 把 profile 的本地数据写入历史记录；`remote` 提供时应用其元数据。

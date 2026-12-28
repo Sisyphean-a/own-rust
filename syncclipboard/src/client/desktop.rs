@@ -59,6 +59,13 @@ pub struct ActiveRemote {
     pub history_sync: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub time: String,
+    pub message: String,
+    pub detail: Option<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DesktopState {
     pub files: super::file_sync::Status,
@@ -69,7 +76,7 @@ pub struct DesktopState {
     pub pending: bool,
     pub feedback: Option<Feedback>,
     pub transfers: VecDeque<(String, String, ProfileType)>,
-    pub logs: VecDeque<String>,
+    pub logs: VecDeque<LogEntry>,
     pub history_revision: u64,
     pub revision: u64,
 }
@@ -137,7 +144,10 @@ impl DesktopController {
             command_tx: None,
             engine_task: None,
         };
-        result.log(format!("数据目录：{}", result.paths.root.display()));
+        result.log_entry(
+            "客户端已启动",
+            Some(format!("本地数据目录：{}", result.paths.root.display())),
+        );
         if config.sync.sync_switch_on {
             if let Err(error) = config.validate() {
                 result.failed("无法启动同步，请检查设置或查看日志。", &error.to_string());
@@ -182,10 +192,15 @@ impl DesktopController {
     }
 
     fn log(&mut self, message: impl Into<String>) {
-        let time = chrono::Local::now().format("%H:%M:%S");
-        self.state
-            .logs
-            .push_back(format!("[{time}] {}", message.into()));
+        self.log_entry(message, None);
+    }
+
+    fn log_entry(&mut self, message: impl Into<String>, detail: Option<String>) {
+        self.state.logs.push_back(LogEntry {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            message: message.into(),
+            detail,
+        });
         if self.state.logs.len() > 500 {
             self.state.logs.pop_front();
         }
@@ -284,7 +299,7 @@ impl DesktopController {
         }));
         self.state.running = true;
         self.command_tx = Some(command_tx);
-        self.log("正在连接远端服务");
+        self.log("正在连接服务器");
     }
 
     fn stop(&mut self) {
@@ -311,7 +326,7 @@ impl DesktopController {
     }
 
     fn failed(&mut self, summary: &str, detail: &str) {
-        self.log(format!("{summary} 诊断：{detail}"));
+        self.log_entry(summary, Some(detail.into()));
         self.state.connection_error = Some(summary.into());
         self.state.status = Connection::Failed;
     }
@@ -338,8 +353,24 @@ impl DesktopController {
         }
     }
 
-    fn transfer(&mut self, direction: &str, kind: ProfileType, id: &str) {
-        self.log(format!("{direction} · {} · {id}", profile_label(kind)));
+    fn transfer(&mut self, direction: &str, kind: ProfileType, id: String, amount: Option<u64>) {
+        let arrow = if direction == "已上传" {
+            "↑"
+        } else {
+            "↓"
+        };
+        let mut message = format!("{arrow} {direction}{}", profile_label(kind));
+        if let Some(n) = amount {
+            let quantity = match kind {
+                ProfileType::Text => format!("{n} 个字符"),
+                _ if n < 1024 => format!("{n} B"),
+                _ if n < 1048576 => format!("{:.1} KiB", n as f64 / 1024.),
+                _ => format!("{:.1} MiB", n as f64 / 1048576.),
+            };
+            message.push_str(" · ");
+            message.push_str(&quantity);
+        }
+        self.log_entry(message, Some(id));
         self.state.transfers.push_front((
             chrono::Local::now().format("%H:%M:%S").to_string(),
             direction.into(),
@@ -364,7 +395,7 @@ impl DesktopController {
             match message {
                 Message::Ready => {
                     self.state.status = Connection::Ready;
-                    self.log("已连接远端服务");
+                    self.log("✓ 服务器连接成功");
                     self.state.history_revision += 1;
                 }
                 Message::Failed(summary, detail) => self.failed(summary, &detail),
@@ -372,18 +403,41 @@ impl DesktopController {
                     EngineEvent::Uploaded {
                         profile_id,
                         profile_type,
-                    } => self.transfer("已上传", profile_type, &profile_id),
+                        amount,
+                    } => self.transfer("已上传", profile_type, profile_id, amount),
                     EngineEvent::Downloaded {
                         profile_id,
                         profile_type,
-                    } => self.transfer("已拉取", profile_type, &profile_id),
-                    EngineEvent::HistorySynced { records } => {
-                        self.log(format!("已同步历史记录（{records} 条）"));
+                        amount,
+                    } => self.transfer("已拉取", profile_type, profile_id, amount),
+                    EngineEvent::HistorySynced {
+                        checked,
+                        added,
+                        updated,
+                        processed_local,
+                    } => {
+                        let mut summary = String::from("✓ 历史记录同步完成");
+                        for (label, n) in [
+                            ("新增", added),
+                            ("更新", updated),
+                            ("处理本地变更", processed_local),
+                        ] {
+                            if n > 0 {
+                                summary.push_str(&format!(" · {label} {n} 条"));
+                            }
+                        }
+                        if added == 0 && updated == 0 && processed_local == 0 {
+                            summary = "✓ 历史记录已是最新".into();
+                        }
+                        self.log_entry(
+                            summary,
+                            Some(format!("本次检查了 {checked} 条远端历史记录")),
+                        );
                         self.state.history_revision += 1;
                     }
                     EngineEvent::Connected => {
                         self.state.status = Connection::Realtime;
-                        self.log("实时连接已建立");
+                        self.log("✓ 实时同步已开启");
                     }
                     EngineEvent::Disconnected(reason) => {
                         self.state.status = Connection::Polling;

@@ -71,6 +71,7 @@ pub(super) struct GuiApp {
     log_search: Option<Entity<InputState>>,
     log_scroll: ScrollHandle,
     confirm_clear_logs: bool,
+    show_log_details: bool,
     more_actions: bool,
 }
 impl GuiApp {
@@ -90,6 +91,7 @@ impl GuiApp {
             log_search: None,
             log_scroll: ScrollHandle::new(),
             confirm_clear_logs: false,
+            show_log_details: false,
             more_actions: false,
         })
     }
@@ -262,28 +264,41 @@ impl GuiApp {
             .rounded_lg()
             .bg(rgb(PANEL));
         let mut count = 0;
-        for (ix, line) in logs
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.contains(query.trim()))
-        {
+        let query = query.trim();
+        for (ix, entry) in logs.iter().enumerate() {
+            let summary_match = entry.time.contains(query) || entry.message.contains(query);
+            if !summary_match && !entry.detail.as_ref().is_some_and(|s| s.contains(query)) {
+                continue;
+            }
             count += 1;
-            let (time, message) = line.split_once("] ").unwrap_or(("", line));
+            let mut body = v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(entry.message.clone());
+            let mut line = format!("[{}] {}", entry.time, entry.message);
+            if let Some(detail) = &entry.detail {
+                line.push_str(" · ");
+                line.push_str(detail);
+                if self.show_log_details || !summary_match {
+                    body = body.child(muted(detail.clone()).w_full().whitespace_normal());
+                }
+            }
             list = list.child(
                 h_flex()
                     .flex_shrink_0()
                     .items_start()
                     .px_3()
                     .py_1()
-                    .min_h(px(28.))
+                    .min_h(px(32.))
                     .text_size(px(13.))
                     .gap_3()
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .hover(|d| d.bg(rgb(LINE)))
-                    .child(muted(time.trim_start_matches('[').to_owned()).flex_shrink_0())
-                    .child(div().flex_1().min_w_0().child(message.to_owned()))
-                    .child(Clipboard::new(("copy-log", ix)).value(line.clone())),
+                    .child(muted(entry.time.clone()).flex_shrink_0())
+                    .child(body)
+                    .child(Clipboard::new(("copy-log", ix)).value(line)),
             );
         }
         if count == 0 {
@@ -329,6 +344,20 @@ impl GuiApp {
                 )
                 .child(muted(format!("{count} / {} 条", logs.len())))
                 .child(div().flex_1())
+                .child(
+                    Button::new("log-details")
+                        .ghost()
+                        .label(if self.show_log_details {
+                            "收起详情"
+                        } else {
+                            "展开详情"
+                        })
+                        .disabled(logs.is_empty())
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.show_log_details = !app.show_log_details;
+                            cx.notify();
+                        })),
+                )
                 .child(
                     Button::new("clear")
                         .outline()

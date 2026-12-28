@@ -65,6 +65,7 @@ impl SyncEngine {
         self.emit(EngineEvent::Uploaded {
             profile_id,
             profile_type: dto.profile_type,
+            amount: super::transfer_amount(&profile),
         });
         Ok(Some(format!("{}-{}", dto.profile_type, dto.hash)))
     }
@@ -278,6 +279,7 @@ impl SyncEngine {
         self.emit(EngineEvent::Uploaded {
             profile_id,
             profile_type: dto.profile_type,
+            amount: super::transfer_amount(&profile),
         });
         Ok(())
     }

@@ -17,6 +17,22 @@ use crate::client::history::{ClientHistoryStore, LocalRecord};
 use crate::client::remote::RemoteClient;
 use crate::core::model::{HistoryQueryDto, ProfileType, ServerCapabilitiesDto};
 
+// 文本按完整内容统计字符，不能把预览前缀或协议中的 UTF-16 长度当成字符数。
+fn transfer_amount(profile: &crate::core::profile::Profile) -> Option<u64> {
+    use crate::core::profile::Profile;
+    match profile {
+        Profile::Text(text) => {
+            let content = if text.has_data {
+                text.full_text.as_ref()?
+            } else {
+                &text.text
+            };
+            Some(content.chars().count() as u64)
+        }
+        _ => profile.size()?.try_into().ok(),
+    }
+}
+
 pub struct SyncEngine {
     client: RemoteClient,
     config: ClientConfig,
@@ -49,13 +65,18 @@ pub enum EngineEvent {
     Uploaded {
         profile_id: String,
         profile_type: ProfileType,
+        amount: Option<u64>,
     },
     Downloaded {
         profile_id: String,
         profile_type: ProfileType,
+        amount: Option<u64>,
     },
     HistorySynced {
-        records: usize,
+        checked: usize,
+        added: usize,
+        updated: usize,
+        processed_local: usize,
     },
     Connected,
     Disconnected(String),
@@ -156,18 +177,27 @@ impl SyncEngine {
             EngineEvent::Uploaded {
                 profile_id,
                 profile_type,
+                ..
             } => tracing::info!("已上传 {profile_type} {profile_id}"),
             EngineEvent::Downloaded {
                 profile_id,
                 profile_type,
+                ..
             } => {
                 tracing::info!("已下载 {profile_type} {profile_id}");
                 if self.config.sync.notify_on_downloaded {
                     crate::client::notify::show("剪贴板同步", "已更新本机剪贴板");
                 }
             }
-            EngineEvent::HistorySynced { records } => {
-                tracing::debug!("历史同步完成，共处理 {records} 条")
+            EngineEvent::HistorySynced {
+                checked,
+                added,
+                updated,
+                processed_local,
+            } => {
+                tracing::debug!(
+                    "历史同步完成，检查 {checked} 条，新增 {added} 条，更新 {updated} 条，处理本地变更 {processed_local} 条"
+                )
             }
             EngineEvent::Connected => tracing::info!("SignalR 已连接"),
             EngineEvent::Disconnected(reason) => tracing::warn!("SignalR 已断开: {reason}"),
