@@ -15,7 +15,7 @@ use gpui_component::{
 };
 use syncclipboard::client::{
     desktop::DesktopAction,
-    file_sync::{Action, Conflict, Offer, Status, Task},
+    file_sync::{Action, Conflict, Offer, Status, Task, TaskPhase},
 };
 use syncclipboard::core::file_sync::Head;
 
@@ -325,6 +325,14 @@ impl Page {
                     })),
             )
             .child(more);
+        let (label, color) = match s.phases.get(&t.name) {
+            Some(TaskPhase::Syncing) => ("同步中…", colors().accent),
+            Some(TaskPhase::Pending) => ("确认改动中", colors().warning),
+            Some(TaskPhase::Conflict) => ("有冲突", colors().warning),
+            Some(TaskPhase::Failed) => ("同步失败", colors().danger),
+            Some(TaskPhase::Synced) => ("已同步", colors().accent),
+            None => ("等待同步", colors().muted),
+        };
         let mut root = card().child(
             h_flex()
                 .gap_3()
@@ -334,6 +342,13 @@ impl Page {
                     root_display,
                     detail,
                 ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(rgb(color))
+                        .child(label),
+                )
                 .child(actions),
         );
         if self.leave.as_ref() == Some(&t.name) {
@@ -525,14 +540,21 @@ impl Page {
         root.into_any_element()
     }
 
-    fn list(&self, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+    fn list(&self, s: &Status, remote: Option<&str>, cx: &mut Context<GuiApp>) -> AnyElement {
         let scope_empty = s.scope.is_empty();
         let toolbar = h_flex()
             .items_center()
             .gap_2()
-            .child(heading("本机任务"))
-            .child(muted(format!("{} 项", s.tasks.len())))
-            .child(div().flex_1())
+            .child(heading("文件同步").flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(remote, |d, address| {
+                        d.child(muted(address.to_owned()).truncate())
+                    }),
+            )
             .when(!s.message.is_empty(), |d| {
                 d.child(muted(s.message.clone()).min_w_0().truncate())
             })
@@ -619,11 +641,11 @@ impl Page {
         layout.child(root).into_any_element()
     }
 
-    fn ui(&self, s: &Status, cx: &mut Context<GuiApp>) -> AnyElement {
+    fn ui(&self, s: &Status, remote: Option<&str>, cx: &mut Context<GuiApp>) -> AnyElement {
         if let Some(editor) = &self.editor {
             editor.render(s, cx)
         } else {
-            self.list(s, cx)
+            self.list(s, remote, cx)
         }
     }
 
@@ -858,7 +880,13 @@ impl GuiApp {
             self.files_send(action);
         }
         let s = &self.desktop.state.files;
-        let page = self.files.ui(s, cx);
+        let state = &self.desktop.state;
+        let remote = state
+            .active_server
+            .as_ref()
+            .filter(|_| state.running)
+            .map(|server| server.address.as_str());
+        let page = self.files.ui(s, remote, cx);
         v_flex()
             .id("files-page")
             .flex_1()

@@ -145,7 +145,7 @@ async fn desktop_retries_without_clipboard_or_manual_refresh() {
 use std::fs;
 use syncclipboard::client::{
     config::{AppPaths, ClientConfig},
-    file_sync::{Action, Session, Task},
+    file_sync::{Action, Session, Task, TaskPhase},
 };
 use syncclipboard::server::{
     api::router,
@@ -188,6 +188,7 @@ async fn offline_start_reconnect_conflict_delete_restore() {
         })
     };
     assert!(left.command(join(work.clone())).await.is_err());
+    assert_eq!(left.status().phases["pi"], TaskPhase::Failed);
     assert!(path.exists());
     let service = app(dir).await;
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -202,7 +203,9 @@ async fn offline_start_reconnect_conflict_delete_restore() {
         .unwrap();
     assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
     refresh(&mut left).await;
+    assert_eq!(left.status().phases["pi"], TaskPhase::Pending);
     refresh(&mut left).await;
+    assert_eq!(left.status().phases["pi"], TaskPhase::Synced);
     let mut right = Session::open(&b, &config, true).await.unwrap();
     right.command(join(home.clone())).await.unwrap();
     assert_eq!(fs::read(&path).unwrap(), fs::read(&copy).unwrap());
@@ -222,6 +225,7 @@ async fn offline_start_reconnect_conflict_delete_restore() {
     refresh(&mut right).await;
     refresh(&mut right).await;
     let conflict = right.status().conflicts[0].clone();
+    assert_eq!(right.status().phases["pi"], TaskPhase::Conflict);
     assert!(conflict.preview.contains("office"));
     right
         .command(Action::Choose(conflict, false))
@@ -230,6 +234,7 @@ async fn offline_start_reconnect_conflict_delete_restore() {
     right = Session::open(&b, &config, true).await.unwrap();
     refresh(&mut right).await;
     assert!(right.status().conflicts.is_empty());
+    assert_eq!(right.status().phases["pi"], TaskPhase::Synced);
     assert_eq!(fs::read(&copy).unwrap(), b"office");
     fs::remove_file(&copy).unwrap();
     refresh(&mut right).await;

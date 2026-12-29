@@ -429,26 +429,30 @@ impl Render for GuiApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(
-                        h_flex()
-                            .h(px(48.))
-                            .px_4()
-                            .gap_4()
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(rgb(colors().line))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.tab.title()),
-                            )
-                            .when(self.tab != Tab::Overview, |bar| {
-                                bar.when_some(remote, |bar, server| {
-                                    bar.child(muted(server.address.clone()).min_w_0().truncate())
-                                })
-                            }),
-                    )
+                    .when(self.tab != Tab::Files, |page| {
+                        page.child(
+                            h_flex()
+                                .h(px(48.))
+                                .px_4()
+                                .gap_4()
+                                .flex_shrink_0()
+                                .border_b_1()
+                                .border_color(rgb(colors().line))
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.tab.title()),
+                                )
+                                .when(self.tab != Tab::Overview, |bar| {
+                                    bar.when_some(remote, |bar, server| {
+                                        bar.child(
+                                            muted(server.address.clone()).min_w_0().truncate(),
+                                        )
+                                    })
+                                }),
+                        )
+                    })
                     .child(v_flex().flex_1().min_h_0().px_4().py_3().child(page))
                     .child(
                         h_flex()

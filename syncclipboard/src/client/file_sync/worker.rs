@@ -28,8 +28,9 @@ impl Worker {
                             let config = ClientConfig::load(&paths)?;
                             let key = digest(&serde_json::to_vec(&config)?);
                             if active.as_ref().is_none_or(|(k, _)| *k != key) {
-                                active =
-                                    Some((key, Session::open(&paths, &config, no_proxy).await?));
+                                let mut session = Session::open(&paths, &config, no_proxy).await?;
+                                session.updates = Some(tx.clone());
+                                active = Some((key, session));
                             }
                             Ok::<_, anyhow::Error>(())
                         }

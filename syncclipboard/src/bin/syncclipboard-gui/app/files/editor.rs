@@ -88,7 +88,6 @@ pub(super) struct Editor {
     tree: Tree,
     info: Option<SelectionInfo>,
     result: Option<mpsc::Receiver<anyhow::Result<SelectionInfo>>>,
-    warning_accepted: bool,
     error: String,
     submitted: bool,
     source: Option<Offer>,
@@ -149,7 +148,6 @@ impl Editor {
             info: None,
             result: None,
             error: String::new(),
-            warning_accepted: false,
             submitted: false,
             source: None,
             quick: false,
@@ -203,7 +201,6 @@ impl Editor {
     fn preview(&mut self) {
         self.info = None;
         self.error.clear();
-        self.warning_accepted = false;
         self.task.include = self.tree.selected.iter().cloned().collect();
         let task = self.task.clone();
         let (tx, rx) = mpsc::channel();
@@ -453,20 +450,10 @@ impl Editor {
                     .on_click(Self::close_on_click(cx)),
             )
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_base()
-                            .truncate()
-                            .child(title.to_owned()),
-                    )
-                    .when(self.mode == Mode::Edit, |d| {
-                        d.child(muted(display(&self.task.root)).truncate())
-                    }),
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_base()
+                    .child(title.to_owned()),
             );
         if self.mode != Mode::Edit {
             let name_field = if self.mode == Mode::Create {
@@ -581,50 +568,6 @@ impl Editor {
             );
         }
 
-        let sensitive = self.info.as_ref().is_some_and(|i| !i.sensitive.is_empty());
-        if sensitive && let Some(info) = &self.info {
-            let warning = if info.sensitive.len() == 1 {
-                format!("{} 可能含有敏感信息", info.sensitive[0])
-            } else {
-                format!(
-                    "{} 等 {} 项可能含有敏感信息",
-                    info.sensitive[0],
-                    info.sensitive.len()
-                )
-            };
-            body = body.child(
-                h_flex()
-                    .flex_wrap()
-                    .flex_shrink_0()
-                    .w_full()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(rgb(colors().warning_bg))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .gap_2()
-                            .text_color(rgb(colors().warning))
-                            .child(Icon::new(IconName::TriangleAlert).small())
-                            .child(div().flex_1().min_w_0().text_sm().child(warning)),
-                    )
-                    .child(
-                        Checkbox::new("editor-warning")
-                            .small()
-                            .label("已检查，仍要同步")
-                            .checked(self.warning_accepted)
-                            .on_click(cx.listener(|app, checked: &bool, _, cx| {
-                                if let Some(editor) = app.files.editor.as_mut() {
-                                    editor.warning_accepted = *checked;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
         let duplicate = self.mode == Mode::Create
             && (s.tasks.iter().any(|t| t.name == self.task.name.trim())
                 || s.available.iter().any(|t| t.name == self.task.name.trim()));
@@ -652,17 +595,11 @@ impl Editor {
                     .child(s.action_error.clone()),
             );
         }
-        let consequence = if self.mode == Mode::Join {
-            "双向同步修改和删除，首次冲突会先询问。"
-        } else {
-            "双向同步修改和删除。取消勾选不会删除文件。"
-        };
 
         let ready = !self.submitted
             && !duplicate
             && self.info.is_some()
             && self.error.is_empty()
-            && (!sensitive || self.warning_accepted)
             && !self.task.name.trim().is_empty()
             && !self.task.include.is_empty();
         let label = match self.mode {
@@ -675,7 +612,7 @@ impl Editor {
             .items_center()
             .gap_2()
             .pt_1()
-            .child(muted(consequence).flex_1().min_w_0())
+            .justify_end()
             .child(
                 Button::new("editor-cancel")
                     .ghost()
@@ -717,7 +654,7 @@ impl Editor {
             .flex_1()
             .min_h_0()
             .gap_3()
-            .child(header)
+            .when(self.mode != Mode::Edit, |d| d.child(header))
             .child(body)
             .child(footer)
             .into_any_element()
@@ -731,7 +668,20 @@ impl Editor {
             .px_3()
             .py_2()
             .border_b_1()
-            .border_color(rgb(colors().line));
+            .border_color(rgb(colors().line))
+            .when(self.mode == Mode::Edit, |bar| {
+                bar.child(
+                    Button::new("editor-return")
+                        .ghost()
+                        .icon(IconName::ArrowLeft)
+                        .tooltip(format!(
+                            "返回同步任务 · {} · {}",
+                            self.task.name,
+                            display(&self.task.root)
+                        ))
+                        .on_click(Self::close_on_click(cx)),
+                )
+            });
         if let Some(input) = &self.filter_input {
             bar = bar.child(
                 div().flex_1().min_w(px(180.)).max_w(px(320.)).child(

@@ -49,8 +49,18 @@ pub struct Conflict {
     pub remote: Option<String>,
     pub preview: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskPhase {
+    Syncing,
+    Pending,
+    Conflict,
+    Failed,
+    Synced,
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub phases: BTreeMap<String, TaskPhase>,
     pub scope: String,
     pub tasks: Vec<Task>,
     pub available: Vec<Offer>,
@@ -89,6 +99,7 @@ pub struct Session {
     api: OfficialClient,
     dir: PathBuf,
     store: Store,
+    updates: Option<tokio::sync::watch::Sender<Status>>,
     status: Status,
     device: String,
     dirty: bool,
@@ -133,6 +144,7 @@ impl Session {
                 scope,
                 ..Default::default()
             },
+            updates: None,
             device,
             dirty: false,
             catalog: BTreeMap::new(),
@@ -391,7 +403,41 @@ impl Session {
             .insert(path.into(), head);
         Ok(())
     }
+    fn phase(&mut self, name: &str, phase: TaskPhase) {
+        self.status.phases.insert(name.to_owned(), phase);
+        if let Some(tx) = &self.updates {
+            tx.send_modify(|status| {
+                status.phases.insert(name.to_owned(), phase);
+            });
+        }
+    }
+
     async fn cycle(&mut self, choice: Option<(Conflict, bool)>) -> Result<()> {
+        self.status.phases.clear();
+        if !self.status.tasks.is_empty() {
+            self.status.message = "正在检查变更…".into();
+            if let Some(tx) = &self.updates {
+                tx.send_replace(self.status.clone());
+            }
+        }
+        let errors = match self.sync_tasks(choice).await {
+            Ok(errors) => errors,
+            Err(e) => {
+                for task in &self.status.tasks {
+                    self.status
+                        .phases
+                        .insert(task.name.clone(), TaskPhase::Failed);
+                }
+                return Err(e);
+            }
+        };
+        if !errors.is_empty() {
+            bail!("{}", errors.join("；"));
+        }
+        Ok(())
+    }
+
+    async fn sync_tasks(&mut self, choice: Option<(Conflict, bool)>) -> Result<Vec<String>> {
         let heads: Vec<Head> = self
             .api
             .file_request(Method::GET, "heads")?
@@ -408,7 +454,10 @@ impl Session {
             .map(|c| ((c.task.clone(), c.path.clone()), c))
             .collect();
         for task in self.status.tasks.clone() {
+            self.phase(&task.name, TaskPhase::Syncing);
+            let before = errors.len();
             if let Err(e) = self.publish(&task, &heads).await {
+                self.phase(&task.name, TaskPhase::Failed);
                 errors.push(format!("{}：{e:#}", task.name));
                 continue;
             }
@@ -418,6 +467,7 @@ impl Session {
                 .cloned()
                 .collect();
             if let Err(e) = disk::scan(&task, &mut names) {
+                self.phase(&task.name, TaskPhase::Failed);
                 errors.push(format!("{}：{e:#}", task.name));
                 continue;
             }
@@ -431,6 +481,7 @@ impl Session {
             }
             let mut folded = BTreeSet::new();
             if !names.iter().all(|n| folded.insert(n.to_lowercase())) {
+                self.phase(&task.name, TaskPhase::Failed);
                 errors.push(format!("{}：存在仅大小写不同的路径", task.name));
                 continue;
             }
@@ -445,7 +496,7 @@ impl Session {
                     )
                     .await
                 {
-                    errors.push(format!("{path}：{e:#}"));
+                    errors.push(format!("{}/{path}：{e:#}", task.name));
                 }
             }
             let mut count = 0;
@@ -464,15 +515,22 @@ impl Session {
             self.status
                 .files
                 .extend(self.store.bindings[&task.name].base.values().cloned());
+            let phase = if errors.len() != before {
+                TaskPhase::Failed
+            } else if self.status.conflicts.iter().any(|c| c.task == task.name) {
+                TaskPhase::Conflict
+            } else if self.pending.keys().any(|(name, _)| name == &task.name) {
+                TaskPhase::Pending
+            } else {
+                TaskPhase::Synced
+            };
+            self.phase(&task.name, phase);
         }
         if self.dirty {
             self.save()?;
             self.dirty = false;
         }
-        if !errors.is_empty() {
-            bail!("{}", errors.join("；"));
-        }
-        Ok(())
+        Ok(errors)
     }
     pub async fn command(&mut self, action: Action) -> Result<()> {
         match action {
@@ -494,6 +552,7 @@ impl Session {
                     return Err(e);
                 }
                 self.tasks();
+                self.status.phases.remove(&name);
                 self.status.history.clear();
                 self.status.conflicts.retain(|c| c.task != name);
                 self.status.files.retain(|h| h.task != name);
