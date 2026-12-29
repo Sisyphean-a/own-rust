@@ -10,8 +10,16 @@ mod platform;
 
 #[cfg(not(windows))]
 use arboard_clipboard::platform_read;
+#[cfg(windows)]
+pub use platform::copy_private_text;
 #[cfg(all(windows, feature = "gui"))]
 pub use platform::{HistoryCapture, read_for_local_history, write_local_history_replay};
+
+/// 非 Windows 平台没有可靠的私有剪贴板排除机制，显式报错而不是静默写入。
+#[cfg(not(windows))]
+pub fn copy_private_text(_text: &str) -> Result<()> {
+    bail!("当前平台没有可靠的私有文本剪贴板复制机制")
+}
 
 use std::path::PathBuf;
 

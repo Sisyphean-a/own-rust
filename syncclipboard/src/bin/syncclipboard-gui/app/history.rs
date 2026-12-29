@@ -37,21 +37,19 @@ pub(super) struct HistoryPage {
     history: Option<ClientHistoryStore>,
     content: content::Content,
     editing: bool,
-    edit_starred: bool,
     edit_pinned: bool,
     records: Vec<LocalRecord>,
     filter_page: i32,
     page_has_records: bool,
     filter_search: String,
     filter_types: ProfileTypeFilter,
-    filter_starred: bool,
     filter_untagged: bool,
     filter_show_deleted: bool,
     selected: Option<(ProfileType, String)>,
     edit_title: String,
     edit_tags: String,
     confirm_delete: Option<(ProfileType, String)>,
-    history_error: Option<String>,
+    pub(super) history_error: Option<String>,
     needs_history_refresh: bool,
     inputs: Option<HistoryInputs>,
     _input_subscriptions: Vec<Subscription>,
@@ -63,14 +61,12 @@ impl HistoryPage {
             history: None,
             content: content::Content::default(),
             editing: false,
-            edit_starred: false,
             edit_pinned: false,
             records: Vec::new(),
             filter_page: 1,
             page_has_records: false,
             filter_search: String::new(),
             filter_types: ProfileTypeFilter::ALL,
-            filter_starred: false,
             filter_untagged: false,
             filter_show_deleted: false,
             selected: None,
@@ -165,11 +161,6 @@ impl HistoryPage {
             } else {
                 Some(self.filter_search.clone())
             },
-            starred: if self.filter_starred {
-                Some(true)
-            } else {
-                None
-            },
             search_titles: true,
             sort_by_last_accessed: true,
             ..Default::default()
@@ -237,6 +228,33 @@ impl HistoryPage {
 }
 
 impl GuiApp {
+    fn import_text(&mut self, record: &LocalRecord, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = record.to_profile(&self.paths.history_dir);
+        let title = record.title.clone().unwrap_or_default();
+        let scope = self.desktop.state.snippets.scope.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()?
+                        .block_on(content::original_content(profile?))
+                })
+                .await;
+            let _ = view.update_in(cx, |app, _window, cx| {
+                match result {
+                    Ok(syncclipboard::client::clipboard::ClipboardWrite::Text(body))
+                        if app.desktop.state.snippets.scope == scope =>
+                    {
+                        app.start_import(title, body, cx)
+                    }
+                    Err(e) => app.history.history_error = Some(format!("读取原文失败 · {e:#}")),
+                    _ => app.history.history_error = Some("服务已变更，请重试".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     pub(super) fn ui_history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.history.ensure_inputs(window, cx);
         if self.history.needs_history_refresh {
@@ -278,8 +296,7 @@ impl GuiApp {
         let filtered = self.history.filter_types.0 != ProfileTypeFilter::ALL.0
             || self.history.filter_untagged
             || self.history.filter_show_deleted;
-        let has_reset =
-            filtered || self.history.filter_starred || !self.history.filter_search.is_empty();
+        let has_reset = filtered || !self.history.filter_search.is_empty();
         let search_input = self
             .history
             .inputs
@@ -318,7 +335,6 @@ impl GuiApp {
                         app.history.filter_types = ProfileTypeFilter::ALL;
                         app.history.filter_untagged = false;
                         app.history.filter_show_deleted = false;
-                        app.history.filter_starred = false;
                         app.history.filter_search.clear();
                         app.history.filter_page = 1;
                         app.history.needs_history_refresh = true;
@@ -398,20 +414,6 @@ impl GuiApp {
             .flex_wrap()
             .items_center()
             .gap_4()
-            .child(
-                Checkbox::new("history-starred")
-                    .label("只看收藏")
-                    .checked(self.history.filter_starred)
-                    .small()
-                    .on_click(
-                        cx.listener(|app: &mut GuiApp, checked: &bool, _window, cx| {
-                            app.history.filter_starred = *checked;
-                            app.history.filter_page = 1;
-                            app.history.needs_history_refresh = true;
-                            cx.notify();
-                        }),
-                    ),
-            )
             .child(
                 Checkbox::new("history-untagged")
                     .label("仅无标签")
@@ -637,9 +639,6 @@ impl GuiApp {
             raw
         };
         let mut meta = Vec::new();
-        if record.starred {
-            meta.push("已收藏".into());
-        }
         if record.pinned {
             meta.push("已置顶".into());
         }
@@ -805,35 +804,18 @@ impl GuiApp {
                 .child(muted("标签（可选，用逗号分隔）"))
                 .child(Input::new(&tags_input).w_full())
                 .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_4()
-                        .child(
-                            Checkbox::new("history-edit-starred")
-                                .label("收藏，方便在「只看收藏」里找到")
-                                .checked(self.history.edit_starred)
-                                .small()
-                                .on_click(cx.listener(
-                                    |app: &mut GuiApp, checked: &bool, _window, cx| {
-                                        app.history.edit_starred = *checked;
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(
-                            Checkbox::new("history-edit-pinned")
-                                .label("标为置顶（本页仍按最近使用排序）")
-                                .checked(self.history.edit_pinned)
-                                .small()
-                                .on_click(cx.listener(
-                                    |app: &mut GuiApp, checked: &bool, _window, cx| {
-                                        app.history.edit_pinned = *checked;
-                                        cx.notify();
-                                    },
-                                )),
-                        ),
+                    h_flex().w_full().flex_wrap().items_center().gap_4().child(
+                        Checkbox::new("history-edit-pinned")
+                            .label("标为置顶（本页仍按最近使用排序）")
+                            .checked(self.history.edit_pinned)
+                            .small()
+                            .on_click(cx.listener(
+                                |app: &mut GuiApp, checked: &bool, _window, cx| {
+                                    app.history.edit_pinned = *checked;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
                 );
         } else {
             if record.profile_type == ProfileType::Image && !record.is_deleted {
@@ -928,12 +910,23 @@ impl GuiApp {
             );
         } else {
             actions = actions.child(self.history.content.copy_button(&record, true, cx));
+            if cfg!(windows) && record.profile_type == ProfileType::Text {
+                let original = record.clone();
+                actions = actions.child(
+                    Button::new("history-snippet")
+                        .outline()
+                        .label("保存到文本库")
+                        .on_click(cx.listener(move |app: &mut GuiApp, _, window, cx| {
+                            app.import_text(&original, window, cx);
+                        })),
+                );
+            }
             let record_edit = record.clone();
             actions = actions.child(
                 Button::new("history-edit-start")
                     .label("整理")
                     .outline()
-                    .tooltip("添加备注、标签、收藏或置顶标记")
+                    .tooltip("添加备注、标签或置顶标记")
                     .on_click(
                         cx.listener(move |app: &mut GuiApp, _: &ClickEvent, window, cx| {
                             app.begin_history_edit(&record_edit, window, cx);
@@ -1082,7 +1075,6 @@ impl GuiApp {
             let history = &mut self.history;
             history.edit_title = title.clone();
             history.edit_tags = tags.clone();
-            history.edit_starred = record.starred;
             history.edit_pinned = record.pinned;
             history.editing = true;
             history.history_error = None;
@@ -1108,7 +1100,7 @@ impl GuiApp {
             title: (record.title.as_deref().unwrap_or_default() != history.edit_title.as_str())
                 .then(|| history.edit_title.clone()),
             tags: (record.tags.as_deref().unwrap_or_default() != tags.as_slice()).then_some(tags),
-            starred: (history.edit_starred != record.starred).then_some(history.edit_starred),
+            starred: None,
             pinned: (history.edit_pinned != record.pinned).then_some(history.edit_pinned),
             ..Default::default()
         };

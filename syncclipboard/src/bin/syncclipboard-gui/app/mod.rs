@@ -3,6 +3,7 @@ mod files;
 mod history;
 mod overview;
 mod settings;
+mod snippets;
 
 use super::theme::{badge, colors, muted};
 use desktop::DesktopSession;
@@ -29,14 +30,16 @@ use syncclipboard::client::desktop::DesktopAction;
 enum Tab {
     Overview,
     History,
+    Snippets,
     Files,
     Logs,
     Settings,
 }
 impl Tab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Overview,
         Self::History,
+        Self::Snippets,
         Self::Files,
         Self::Logs,
         Self::Settings,
@@ -45,6 +48,7 @@ impl Tab {
         match self {
             Self::Overview => "同步概览",
             Self::History => "剪贴板历史",
+            Self::Snippets => "文本库",
             Self::Files => "文件同步",
             Self::Logs => "运行日志",
             Self::Settings => "设置",
@@ -54,6 +58,7 @@ impl Tab {
         match self {
             Self::Overview => IconName::LayoutDashboard,
             Self::History => IconName::GalleryVerticalEnd,
+            Self::Snippets => IconName::BookOpen,
             Self::Files => IconName::Folder,
             Self::Logs => IconName::SquareTerminal,
             Self::Settings => IconName::Settings,
@@ -66,6 +71,8 @@ pub(super) struct GuiApp {
     settings: Settings,
     desktop: DesktopSession,
     history: HistoryPage,
+    snippets: snippets::Page,
+    snippet_drafts: std::collections::HashMap<String, snippets::Draft>,
     files: files::Page,
     tab: Tab,
     log_search: Option<Entity<InputState>>,
@@ -86,6 +93,8 @@ impl GuiApp {
             settings: Settings::new(config, no_proxy),
             desktop,
             history: HistoryPage::new(),
+            snippets: snippets::Page::default(),
+            snippet_drafts: Default::default(),
             files: files::Page::default(),
             tab: Tab::Overview,
             log_search: None,
@@ -152,6 +161,9 @@ impl GuiApp {
         self.confirm_clear_logs = false;
         self.more_actions = false;
         self.tab = tab;
+        if tab == Tab::Snippets {
+            self.refresh_snippets();
+        }
         if tab == Tab::Files && !self.desktop.state.files.scope.is_empty() {
             self.desktop.action(DesktopAction::Files(
                 self.desktop.state.files.scope.clone(),
@@ -203,6 +215,9 @@ impl GuiApp {
                     }),
             );
         for tab in Tab::ALL {
+            if !cfg!(windows) && tab == Tab::Snippets {
+                continue;
+            }
             let active = self.tab == tab;
             side = side.child(
                 h_flex()
@@ -408,6 +423,7 @@ impl Render for GuiApp {
         let compact = window.viewport_size().width < px(900.);
         let page = match self.tab {
             Tab::Overview => self.ui_overview(cx),
+            Tab::Snippets => self.ui_snippets(window, cx),
             Tab::Files => self.ui_files(window, cx),
             Tab::History => self.ui_history(window, cx),
             Tab::Settings => self.ui_settings(window, cx),

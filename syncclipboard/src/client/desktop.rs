@@ -68,6 +68,7 @@ pub struct LogEntry {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DesktopState {
+    pub snippets: super::snippets::Status,
     pub files: super::file_sync::Status,
     pub status: Connection,
     pub connection_error: Option<String>,
@@ -97,6 +98,7 @@ impl DesktopState {
 
 #[derive(Serialize, Deserialize)]
 pub enum DesktopAction {
+    Snippets(super::snippets::Command),
     Files(String, super::file_sync::Action),
     Start,
     Stop,
@@ -114,6 +116,7 @@ enum Message {
 }
 
 pub struct DesktopController {
+    snippets: super::snippets::Worker,
     files: super::file_sync::Worker,
     paths: AppPaths,
     no_proxy: bool,
@@ -132,6 +135,7 @@ impl DesktopController {
         let config = ClientConfig::load(&paths)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut result = Self {
+            snippets: super::snippets::Worker::new(paths.clone(), no_proxy)?,
             files: super::file_sync::Worker::new(paths.clone(), no_proxy)?,
             paths,
             no_proxy,
@@ -182,6 +186,11 @@ impl DesktopController {
             DesktopAction::Command(command) => self.send_command(command),
             DesktopAction::ClearLogs => self.state.logs.clear(),
             DesktopAction::Log(message) => self.log(message),
+            DesktopAction::Snippets(command) => {
+                if self.snippets.commands.send(command).is_err() {
+                    self.state.snippets.message = "文本库后台已退出".into();
+                }
+            }
             DesktopAction::Files(scope, action) => {
                 if self.files.commands.send((scope, action)).is_err() {
                     self.state.files.message = "文件同步后台已退出".into();
@@ -381,6 +390,10 @@ impl DesktopController {
     }
 
     pub fn tick(&mut self) {
+        if self.snippets.updates.has_changed().unwrap_or(false) {
+            self.state.snippets = self.snippets.updates.borrow_and_update().clone();
+            self.state.revision += 1;
+        }
         if self.files.updates.has_changed().unwrap_or(false) {
             self.state.files = self.files.updates.borrow_and_update().clone();
             self.state.revision += 1;

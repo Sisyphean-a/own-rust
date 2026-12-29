@@ -4,6 +4,7 @@ mod file_sync;
 mod history;
 mod history_upload;
 mod response;
+mod snippets;
 mod webdav;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use history::{
     clear_history, get_history, get_history_data, query_history, statistics, update_history,
 };
 use history_upload::upload_history;
+use snippets::{get_snippets, put_snippets};
 use webdav::{
     capabilities, current_profile, file_folder, file_item, root, server_time, server_version,
 };
@@ -49,6 +51,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/file-sync/history", get(get_file_sync_history))
         .route("/api/file-sync/data", get(get_file_sync_data))
         .route("/api/file-sync/change", post(apply_file_sync_change))
+        .route("/api/snippets", get(get_snippets).put(put_snippets))
         .merge(signalr::router())
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(

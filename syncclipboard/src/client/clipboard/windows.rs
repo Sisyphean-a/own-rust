@@ -18,8 +18,25 @@ use windows::core::{PCWSTR, w};
 use super::{ClipboardSnapshot, ClipboardWrite};
 
 const CF_HDROP_FORMAT: u32 = 15;
+const CF_UNICODETEXT_FORMAT: u32 = 13;
+const EXCLUDE_MONITOR_FORMAT: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
+const CAN_INCLUDE_HISTORY_FORMAT: PCWSTR = w!("CanIncludeInClipboardHistory");
+const CAN_UPLOAD_CLOUD_FORMAT: PCWSTR = w!("CanUploadToCloudClipboard");
 
 pub(super) fn read() -> Result<ClipboardSnapshot> {
+    // 标记检查与 arboard 读取分两次打开剪贴板，期间内容变化时不能沿用旧标记。
+    let before = sequence();
+    if has_format(EXCLUDE_MONITOR_FORMAT)? {
+        return Ok(ClipboardSnapshot::Empty);
+    }
+    let snapshot = read_snapshot()?;
+    if before != sequence() {
+        return Ok(ClipboardSnapshot::Empty);
+    }
+    Ok(snapshot)
+}
+
+fn read_snapshot() -> Result<ClipboardSnapshot> {
     if let Some(files) = read_files()?
         && !files.is_empty()
     {
@@ -52,6 +69,45 @@ pub(super) fn write(content: &ClipboardWrite) -> Result<()> {
     write_formats(content, false)
 }
 
+/// 只写入可显式粘贴的文本，并用系统格式排除历史、云剪贴板、监视器及本应用采集/同步。
+pub fn copy_private_text(text: &str) -> Result<()> {
+    anyhow::ensure!(!text.contains('\0'), "Windows 文本剪贴板不支持空字符");
+    let formats = private_text_formats(text)?;
+    // 先提交所有排除标记，再提交文本；任一步失败都不会留下无标记的敏感文本。
+    let _open = replace_clipboard(&formats)?;
+    drop(formats);
+    #[cfg(feature = "gui")]
+    if let Some(slot) = ORIGINAL.get() {
+        *slot.lock().expect("本地图片交接锁") = None;
+    }
+    Ok(())
+}
+
+fn private_text_formats(text: &str) -> Result<Vec<(u32, Vec<u8>)>> {
+    Ok(vec![
+        (
+            registered_format(EXCLUDE_MONITOR_FORMAT)?,
+            0u32.to_le_bytes().to_vec(),
+        ),
+        (
+            registered_format(CAN_INCLUDE_HISTORY_FORMAT)?,
+            0u32.to_le_bytes().to_vec(),
+        ),
+        (
+            registered_format(CAN_UPLOAD_CLOUD_FORMAT)?,
+            0u32.to_le_bytes().to_vec(),
+        ),
+        (CF_UNICODETEXT_FORMAT, unicode_text_payload(text)),
+    ])
+}
+
+fn unicode_text_payload(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 pub(super) fn is_local_history_replay() -> Result<bool> {
     has_format(REPLAY_FORMAT)
 }
@@ -82,7 +138,7 @@ static ORIGINAL: std::sync::OnceLock<std::sync::Mutex<Option<OriginalImage>>> =
 pub fn read_for_local_history(expected_sequence: u64) -> Result<HistoryCapture> {
     let slot = ORIGINAL.get_or_init(Default::default);
     if is_local_history_replay()?
-        || has_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?
+        || has_format(EXCLUDE_MONITOR_FORMAT)?
         || windows_history_excluded()?
         || read_move_effect()?
     {
@@ -117,7 +173,7 @@ fn has_format(name: PCWSTR) -> Result<bool> {
 
 #[cfg(feature = "gui")]
 fn windows_history_excluded() -> Result<bool> {
-    Ok(clipboard_dword(w!("CanIncludeInClipboardHistory"))? == Some(0))
+    Ok(clipboard_dword(CAN_INCLUDE_HISTORY_FORMAT)? == Some(0))
 }
 
 fn clipboard_dword(name: PCWSTR) -> Result<Option<u32>> {
@@ -150,18 +206,14 @@ fn write_formats(content: &ClipboardWrite, replay: bool) -> Result<()> {
         // 回贴标记和载荷一起提交，避免被当作一次新的复制。
         formats.push((registered_format(REPLAY_FORMAT)?, vec![1]));
         formats.push((
-            registered_format(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
+            registered_format(EXCLUDE_MONITOR_FORMAT)?,
             0u32.to_le_bytes().to_vec(),
         ));
     }
     match content {
-        ClipboardWrite::Text(text) => formats.push((
-            13, // CF_UNICODETEXT
-            text.encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-        )),
+        ClipboardWrite::Text(text) => {
+            formats.push((CF_UNICODETEXT_FORMAT, unicode_text_payload(text)))
+        }
         ClipboardWrite::ImagePng(bytes) => append_image_formats(&mut formats, bytes)?,
         ClipboardWrite::Files(files) if !files.is_empty() => {
             formats.push((CF_HDROP_FORMAT, build_dropfiles_payload(files)));
@@ -508,6 +560,46 @@ fn native_image_payload_retains_row_order_and_alpha() -> Result<()> {
     bmp.extend_from_slice(&dib);
     let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)?.to_rgba8();
     assert_eq!(decoded, rgba);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn private_text_formats_mark_history_cloud_and_monitor_exclusions() -> Result<()> {
+    let formats = private_text_formats("机密🔒")?;
+    let payload_for = |name: PCWSTR| -> Result<&[u8]> {
+        let format = registered_format(name)?;
+        let payload = formats
+            .iter()
+            .find(|(id, _)| *id == format)
+            .map(|(_, payload)| payload.as_slice())
+            .context("缺少剪贴板排除格式")?;
+        Ok(payload)
+    };
+
+    assert_eq!(
+        payload_for(w!("ExcludeClipboardContentFromMonitorProcessing"))?,
+        0u32.to_le_bytes()
+    );
+    assert_eq!(
+        payload_for(w!("CanIncludeInClipboardHistory"))?,
+        0u32.to_le_bytes()
+    );
+    assert_eq!(
+        payload_for(w!("CanUploadToCloudClipboard"))?,
+        0u32.to_le_bytes()
+    );
+    let text = formats
+        .iter()
+        .find(|(format, _)| *format == CF_UNICODETEXT_FORMAT)
+        .map(|(_, payload)| payload.as_slice())
+        .context("缺少 CF_UNICODETEXT")?;
+    assert_eq!(text, unicode_text_payload("机密🔒"));
+    // 排除标记必须位于文本载荷之前，部分写入失败时不暴露未标记文本。
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(CF_UNICODETEXT_FORMAT)
+    );
     Ok(())
 }
 

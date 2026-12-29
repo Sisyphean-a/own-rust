@@ -12,6 +12,7 @@ use crate::core::profile::Profile;
 use crate::server::config::ServerConfig;
 use crate::server::db::{HARD_CODED_USER_ID, HistoryDb};
 use crate::server::file_sync::FileSyncStore;
+use crate::server::snippets::SnippetStore;
 
 #[derive(Clone, Debug)]
 pub enum ServerEvent {
@@ -23,6 +24,7 @@ pub struct ServerState {
     pub config: Arc<ServerConfig>,
     pub db: Arc<HistoryDb>,
     pub file_sync: Arc<FileSyncStore>,
+    pub snippets: Arc<SnippetStore>,
     pub events: broadcast::Sender<ServerEvent>,
     current_profile: RwLock<Option<ProfileDto>>,
     /// 历史写入串行化，等价于官方 SQLite 静态信号量。
@@ -44,11 +46,14 @@ impl ServerState {
         let db = HistoryDb::open(config.db_path())?;
         let file_sync =
             FileSyncStore::open(config.file_sync_db_path(), config.file_sync_blob_dir())?;
+        let snippets_db_path = config.file_sync_db_path().with_file_name("snippets.db");
+        let snippets = SnippetStore::open(snippets_db_path)?;
         let (events, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
             config: Arc::new(config),
             db: Arc::new(db),
             file_sync: Arc::new(file_sync),
+            snippets: Arc::new(snippets),
             events,
             current_profile: RwLock::new(None),
             history_lock: Mutex::new(()),

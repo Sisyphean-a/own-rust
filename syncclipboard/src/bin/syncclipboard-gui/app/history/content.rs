@@ -520,7 +520,7 @@ fn decode_preview(profile: Profile, bounds: Option<(u32, u32)>) -> Result<Arc<Re
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
-async fn original_content(mut profile: Profile) -> Result<ClipboardWrite> {
+pub(super) async fn original_content(mut profile: Profile) -> Result<ClipboardWrite> {
     ensure!(
         profile.is_local_data_valid(false).await?,
         "本机内容已变更或缺失，请检查原文件"

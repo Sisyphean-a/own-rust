@@ -7,6 +7,7 @@ pub mod db;
 pub mod file_sync;
 pub mod history;
 pub mod signalr;
+pub mod snippets;
 pub mod state;
 
 use std::sync::Arc;

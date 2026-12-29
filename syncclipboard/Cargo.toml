@@ -28,7 +28,7 @@ required-features = ["gui"]
 [features]
 default = ["server"]
 server = ["dep:axum", "dep:axum-server", "dep:mime_guess", "dep:serde_urlencoded"]
-gui = ["dep:rfd", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:embed-resource", "dep:png", "dep:raw-window-handle", "dep:tray-icon", "dep:webp", "rusqlite/blob"]
+gui = ["dep:ring", "dep:rfd", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:embed-resource", "dep:png", "dep:raw-window-handle", "dep:tray-icon", "dep:webp", "rusqlite/blob"]
 
 [dependencies]
 anyhow = "1"
@@ -51,6 +51,7 @@ mime_guess = { version = "2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 percent-encoding = "2"
 regex = "1"
+ring = { version = "0.17", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -91,6 +92,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",

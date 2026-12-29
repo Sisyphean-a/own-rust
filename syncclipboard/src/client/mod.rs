@@ -12,4 +12,6 @@ pub mod notify;
 pub mod platform;
 pub mod remote;
 pub mod signalr;
+#[cfg(feature = "gui")]
+pub mod snippets;
 pub mod sync;

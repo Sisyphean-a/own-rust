@@ -138,6 +138,17 @@ impl OfficialClient {
         self.ignore_certificate_errors
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn snippets_request(
+        &self,
+        method: reqwest::Method,
+    ) -> ApiResult<reqwest::RequestBuilder> {
+        Ok(self
+            .http
+            .request(method, self.endpoint("api/snippets")?)
+            .header(AUTHORIZATION, self.authorization.clone()))
+    }
+
     pub(crate) fn file_request(
         &self,
         method: reqwest::Method,

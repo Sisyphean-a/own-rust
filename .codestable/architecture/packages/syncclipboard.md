@@ -16,6 +16,9 @@
 
 ## 实现职责
 
+- Windows [文本库](../../../syncclipboard/src/client/snippets.rs)按规范化服务地址和用户名隔离本机 SQLite。管理窗口直接对本地代次做条件写，托盘[后台对账](../../../syncclipboard/src/client/snippets/worker.rs)不依赖剪贴板连接。AES-256-GCM 绑定用途和远端版本，恢复码由用户单独保管，设备密钥通过当前 Windows 用户的 DPAPI 保护。
+- Rust [文本库接口](../../../syncclipboard/src/server/api/snippets.rs)沿用 Basic 认证，单服务端实例维护一个库。GET /api/snippets 通过 x-revision 条件读取，PUT 按版本原子替换，冲突返回 409。整库密文上限 4 MiB，备份需一致地保存 server/data/snippets.db（SQLite WAL），服务端不持有解密密钥。
+
 - [文件任务发现](../../../syncclipboard/src/client/file_sync/catalog.rs)通过已有版本接口保存保留条目 `:syncclipboard:selection-v1`，不作为本地文件下发。清单只携带选择项和可选的用户主目录相对位置，不传绝对路径；该条目名称不能通过本地文件路径校验。
 - 桌面端的[配置文件同步](../../../syncclipboard/src/client/file_sync.rs)由 `DesktopController` 独立调度，不依赖剪贴板连接或管理窗口。它与 Rust 服务端共用 `core::file_sync`，在原认证下扩展 `/api/file-sync/`，不改变官方剪贴板契约。[版本库](../../../syncclipboard/src/server/file_sync.rs)使用独立 SQLite 和内容目录，备份或迁移时必须同时保留 `server/data/file_sync.db` 和 `server/file_sync/blobs/`，不套用剪贴板清理策略。
 
