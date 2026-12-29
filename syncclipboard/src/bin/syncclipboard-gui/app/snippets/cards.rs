@@ -8,6 +8,201 @@ pub(super) struct Selection {
     dragging: bool,
 }
 impl GuiApp {
+    fn edit_category(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = field(name.clone(), "分类名称", false, window, cx);
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.snippets.category_edit = Some((name, input));
+        cx.notify();
+    }
+
+    fn category_menu(
+        &self,
+        mut menu: gpui_component::menu::PopupMenu,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::menu::PopupMenu {
+        let p = &self.snippets;
+        let (Some(name), Some(library)) = (&p.category, &p.library) else {
+            return menu;
+        };
+        let names = &library.categories;
+        let Some(index) = names.iter().position(|n| n == name) else {
+            return menu;
+        };
+        let scope = p.scope.clone();
+        let name = name.clone();
+        let rename = name.clone();
+        let original_scope = scope.clone();
+        menu = menu.item(PopupMenuItem::new("重命名").on_click(cx.listener(
+            move |app, _, window, cx| {
+                if app.snippets.scope == original_scope {
+                    app.edit_category(rename.clone(), window, cx);
+                }
+            },
+        )));
+        if names.len() > 1 {
+            for (label, icon, delta) in [
+                ("上移", IconName::ArrowUp, -1isize),
+                ("下移", IconName::ArrowDown, 1),
+            ] {
+                let name = name.clone();
+                let scope = scope.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .disabled(
+                            index
+                                .checked_add_signed(delta)
+                                .is_none_or(|j| j >= names.len()),
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if app.snippets.scope != scope {
+                                return;
+                            }
+                            app.change_snippets(
+                                |l| {
+                                    let Some(i) = l.categories.iter().position(|n| n == &name)
+                                    else {
+                                        anyhow::bail!("分类已变更");
+                                    };
+                                    let j = i.saturating_add_signed(delta);
+                                    if j < l.categories.len() {
+                                        l.categories.swap(i, j);
+                                    }
+                                    Ok(())
+                                },
+                                cx,
+                            );
+                        })),
+                );
+            }
+        }
+        menu.separator()
+            .item(
+                PopupMenuItem::new("移除分类…").on_click(cx.listener(move |_, _, window, cx| {
+                    let view = cx.weak_entity();
+                    let scope = scope.clone();
+                    let name = name.clone();
+                    window.open_dialog(cx, move |dialog, _, _| {
+                        let view = view.clone();
+                        let scope = scope.clone();
+                        let name = name.clone();
+                        dialog
+                            .title("移除分类？")
+                            .child(muted(format!(
+                                "「{name}」中的文本会移到未分类，不会被删除。"
+                            )))
+                            .confirm()
+                            .button_props(
+                                DialogButtonProps::default()
+                                    .ok_text("移除分类")
+                                    .cancel_text("取消")
+                                    .ok_variant(ButtonVariant::Danger),
+                            )
+                            .w(px(400.))
+                            .on_ok(move |_, _, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    view.update(cx, |app, cx| {
+                                        if app.snippets.scope == scope
+                                            && app.change_snippets(|l| l.rename(&name, ""), cx)
+                                        {
+                                            app.snippets.category = Some(String::new());
+                                        }
+                                    });
+                                }
+                                true
+                            })
+                    });
+                })),
+            )
+    }
+
+    fn category_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((old, input)) = &self.snippets.category_edit else {
+            return h_flex()
+                .flex_shrink_0()
+                .pl_4()
+                .pr_2()
+                .pt_2()
+                .pb_1()
+                .child(muted("分类").flex_1())
+                .child(
+                    Button::new("add-cat")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .tooltip("新增分类")
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.edit_category(String::new(), window, cx);
+                        })),
+                )
+                .into_any_element();
+        };
+        let old = old.clone();
+        let field = input.clone();
+        v_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(rgb(colors().line))
+            .child(
+                muted(if old.is_empty() {
+                    "新增分类"
+                } else {
+                    "重命名分类"
+                })
+                .px_1(),
+            )
+            .child(private_input(input, cx))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        Button::new("cancel-name")
+                            .small()
+                            .ghost()
+                            .label("取消")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.snippets.category_edit = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-name")
+                            .small()
+                            .primary()
+                            .label("保存")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let name = field.read(cx).value().trim().to_string();
+                                if name == old && !name.is_empty() {
+                                    app.snippets.category_edit = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                if app.change_snippets(
+                                    |l| {
+                                        ensure!(!name.is_empty(), "请输入分类名称");
+                                        if old.is_empty() {
+                                            ensure!(!l.categories.contains(&name), "分类已存在");
+                                            l.add_category(&name);
+                                        } else {
+                                            l.rename(&old, &name)?;
+                                        }
+                                        Ok(())
+                                    },
+                                    cx,
+                                ) {
+                                    app.snippets.category_edit = None;
+                                    app.snippets.category = Some(name);
+                                    app.snippets.trash = false;
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn categories(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.snippets;
         let library = p.library.as_ref().unwrap();
@@ -38,20 +233,42 @@ impl GuiApp {
             } else {
                 library.entries.len() - deleted
             };
+            let show_menu = active
+                && p.category_edit.is_none()
+                && category.as_ref().is_some_and(|name| !name.is_empty());
             list = list.child(
                 h_flex()
                     .id(("filter", i))
                     .flex_shrink_0()
-                    .gap_2()
+                    .gap_1()
+                    .h(px(36.))
                     .cursor_pointer()
-                    .px_2()
-                    .py_2()
+                    .pl_2()
+                    .pr_2()
                     .rounded_md()
                     .when(active, |d| {
                         d.bg(rgb(colors().tint)).text_color(rgb(colors().accent))
                     })
                     .when(!active, |d| d.hover(|d| d.bg(rgb(colors().hover))))
                     .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(show_menu, |row| {
+                        let view = cx.weak_entity();
+                        row.child(
+                            Button::new(("category-actions", i))
+                                .small()
+                                .ghost()
+                                .icon(IconName::Ellipsis)
+                                .dropdown_menu_with_anchor(
+                                    gpui::Corner::TopRight,
+                                    move |menu, _, cx| {
+                                        let Some(view) = view.upgrade() else {
+                                            return menu;
+                                        };
+                                        view.update(cx, |app, cx| app.category_menu(menu, cx))
+                                    },
+                                ),
+                        )
+                    })
                     .child(div().text_xs().child(count.to_string()))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.snippets.category = category.clone();
@@ -62,128 +279,6 @@ impl GuiApp {
                     })),
             );
         }
-        let mut actions = v_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .p_2()
-            .border_t_1()
-            .border_color(rgb(colors().line));
-        if let Some((old, input)) = &p.category_edit {
-            let old = old.clone();
-            let field = input.clone();
-            actions = actions.child(private_input(input, cx)).child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("cancel-name")
-                            .small()
-                            .ghost()
-                            .label("取消")
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.snippets.category_edit = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("save-name")
-                            .small()
-                            .primary()
-                            .label("保存")
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                let name = field.read(cx).value().trim().to_string();
-                                if app.change_snippets(
-                                    |l| {
-                                        ensure!(!name.is_empty(), "请输入分类名称");
-                                        if old.is_empty() {
-                                            ensure!(!l.categories.contains(&name), "分类已存在");
-                                            l.add_category(&name);
-                                        } else {
-                                            l.rename(&old, &name)?;
-                                        }
-                                        Ok(())
-                                    },
-                                    cx,
-                                ) {
-                                    app.snippets.category_edit = None;
-                                    app.snippets.category = Some(name);
-                                    app.snippets.trash = false;
-                                }
-                            })),
-                    ),
-            );
-        } else {
-            for (id, label, old) in [
-                ("add-cat", "新增分类", String::new()),
-                (
-                    "rename-cat",
-                    "重命名",
-                    p.category.clone().unwrap_or_default(),
-                ),
-            ] {
-                if id == "rename-cat" && old.is_empty() {
-                    continue;
-                }
-                actions = actions.child(
-                    Button::new(id)
-                        .small()
-                        .ghost()
-                        .when(id == "add-cat", |b| b.icon(IconName::Plus))
-                        .label(label)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            let input = field(old.clone(), "分类名称", false, window, cx);
-                            input.update(cx, |s, cx| s.focus(window, cx));
-                            app.snippets.category_edit = Some((old.clone(), input));
-                            cx.notify();
-                        })),
-                );
-            }
-            if let Some(name) = p.category.clone().filter(|n| !n.is_empty()) {
-                let mut row = h_flex().gap_1();
-                for (id, icon, label, delta) in [
-                    ("up-cat", IconName::ArrowUp, "上移分类", -1isize),
-                    ("down-cat", IconName::ArrowDown, "下移分类", 1),
-                ] {
-                    let name = name.clone();
-                    row = row.child(
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .icon(icon)
-                            .tooltip(label)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.change_snippets(
-                                    |l| {
-                                        if let Some(i) =
-                                            l.categories.iter().position(|n| n == &name)
-                                        {
-                                            let j = i.saturating_add_signed(delta);
-                                            if j < l.categories.len() {
-                                                l.categories.swap(i, j);
-                                            }
-                                        }
-                                        Ok(())
-                                    },
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-                actions = actions.child(
-                    row.child(
-                        Button::new("del-cat")
-                            .small()
-                            .ghost()
-                            .label("移除分类")
-                            .tooltip("保留文本，移到未分类")
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if app.change_snippets(|l| l.rename(&name, ""), cx) {
-                                    app.snippets.category = Some(String::new());
-                                }
-                            })),
-                    ),
-                );
-            }
-        }
         v_flex()
             .w(px(164.))
             .flex_shrink_0()
@@ -192,7 +287,7 @@ impl GuiApp {
             .border_1()
             .border_color(rgb(colors().line))
             .rounded_lg()
-            .child(muted("分类").px_4().pt_3().pb_1())
+            .child(self.category_header(cx))
             .child(
                 div()
                     .flex_1()
@@ -201,7 +296,6 @@ impl GuiApp {
                     .overflow_y_scrollbar()
                     .child(list.px_2().py_1()),
             )
-            .child(actions)
             .into_any_element()
     }
 

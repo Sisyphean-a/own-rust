@@ -184,36 +184,7 @@ impl GuiApp {
             .border_r_1()
             .border_color(rgb(colors().line))
             .p_3()
-            .gap_1()
-            .child(
-                h_flex()
-                    .h(px(40.))
-                    .gap_2()
-                    .justify_center()
-                    .mb_2()
-                    .child(
-                        h_flex()
-                            .justify_center()
-                            .size(px(32.))
-                            .rounded_lg()
-                            .bg(rgb(colors().accent))
-                            .text_color(rgb(colors().on_accent))
-                            .child(
-                                v_flex()
-                                    .items_center()
-                                    .child(Icon::new(IconName::ArrowRight).size_5().mb(px(-5.)))
-                                    .child(Icon::new(IconName::ArrowLeft).size_5().mt(px(-5.))),
-                            ),
-                    )
-                    .when(!compact, |d| {
-                        d.child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_base()
-                                .child("SyncClipboard"),
-                        )
-                    }),
-            );
+            .gap_1();
         for tab in Tab::ALL {
             if !cfg!(windows) && tab == Tab::Snippets {
                 continue;
