@@ -166,7 +166,23 @@ syncclipboard history sync
 - `latest`：最近一次发布成功的镜像。`sha-<完整 Git commit SHA>`：按源码版本选用镜像。要求镜像内容始终不变时，使用 `ghcr.io/sisyphean-a/syncclipboard-server@sha256:<digest>`。
 - 第一次发布后，在 GitHub 的包设置中确认可见性。公开包可匿名拉取；保留私有时，服务器用有包读取权限的 GitHub 账户及带 `read:packages` 的 classic PAT，通过 `docker login ghcr.io --password-stdin` 登录。工作流发布使用仓库的 `GITHUB_TOKEN`，不需要另存发布令牌。
 
-**已有 Compose 部署**：不要另起一套容器。在现有 `syncclipboard-server` 服务或 override 中，只把 `image` 改为上面的 GHCR 镜像；移除已有的 `pull_policy: never`；保留端口、凭据、Docker 网络及 `/app/data` 的宿主机挂载。然后在原 Compose 目录执行：
+**已使用固定 GHCR 镜像的 Linux 主机**可以用 [更新脚本](scripts/update-server.py)。适用条件为服务和容器均名为 `syncclipboard-server`，使用 `docker-compose.yml` 与 `docker-compose.override.yml`，后者有独立的 `image: ...:sha-...` 或 `image: ...@sha256:...` 行。需要本机 `127.0.0.1` 映射容器端口 `5033`、绑定挂载 `/app/data`、通过环境变量配置账号密码，且当前服务支持文件同步接口。
+
+以 root 在 Linux 仓库根目录安装一次。主机需要 Python 3.6+、GNU tar 和 Docker Compose v2。
+
+```bash
+install -m 0755 syncclipboard/scripts/update-server.py /usr/local/sbin/update-syncclipboard
+```
+
+之后在任意目录执行以下命令即可更新。加 `--check` 只拉取并对比版本。
+
+```bash
+update-syncclipboard
+```
+
+脚本使用 GHCR 最近成功发布的 `latest`。镜像相同时不重启。有更新时只停止该服务，在数据目录旁创建 `syncclipboard-backup-*`，备份并校验数据，保存原 override，再按镜像摘要切换。脚本检查本机文件同步和文本库接口，失败时尝试恢复原配置和镜像，不自动覆盖数据。备份含私有数据，按需保管和清理。若遇到不兼容的数据迁移，停服后再从备份的 `data.tar` 恢复到空数据目录。
+
+**其他已有 Compose 部署**：不要另起一套容器。在现有 `syncclipboard-server` 服务或 override 中，只把 `image` 改为上面的 GHCR 镜像；移除已有的 `pull_policy: never`；保留端口、凭据、Docker 网络及 `/app/data` 的宿主机挂载。然后在原 Compose 目录执行：
 
 ```bash
 docker compose pull syncclipboard-server &&
