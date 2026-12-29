@@ -445,7 +445,7 @@ impl Render for GuiApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .when(self.tab != Tab::Files, |page| {
+                    .when(!matches!(self.tab, Tab::Files | Tab::Snippets), |page| {
                         page.child(
                             h_flex()
                                 .h(px(48.))

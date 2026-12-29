@@ -10,14 +10,18 @@ pub(super) struct Selection {
 impl GuiApp {
     pub(super) fn categories(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.snippets;
-        let names = &p.library.as_ref().unwrap().categories;
-        let mut list = v_flex()
-            .w(px(160.))
-            .flex_shrink_0()
-            .h_full()
-            .gap_1()
-            .id("snippet-categories")
-            .overflow_y_scrollbar();
+        let library = p.library.as_ref().unwrap();
+        let names = &library.categories;
+        let mut totals = std::collections::HashMap::new();
+        let mut deleted = 0;
+        for e in library.entries.values() {
+            if e.deleted {
+                deleted += 1;
+            } else {
+                *totals.entry(e.category.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut list = v_flex().gap_1();
         let filters = [
             (None, "全部".to_string(), false),
             (Some(String::new()), "未分类".into(), false),
@@ -27,19 +31,28 @@ impl GuiApp {
         .chain([(None, "回收站".into(), true)]);
         for (i, (category, label, trash)) in filters.enumerate() {
             let active = p.category == category && p.trash == trash;
+            let count = if trash {
+                deleted
+            } else if let Some(name) = category.as_deref() {
+                totals.get(name).copied().unwrap_or(0)
+            } else {
+                library.entries.len() - deleted
+            };
             list = list.child(
-                div()
+                h_flex()
                     .id(("filter", i))
+                    .flex_shrink_0()
+                    .gap_2()
                     .cursor_pointer()
-                    .px_3()
+                    .px_2()
                     .py_2()
                     .rounded_md()
-                    .truncate()
                     .when(active, |d| {
                         d.bg(rgb(colors().tint)).text_color(rgb(colors().accent))
                     })
-                    .hover(|d| d.bg(rgb(colors().hover)))
-                    .child(label)
+                    .when(!active, |d| d.hover(|d| d.bg(rgb(colors().hover))))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(div().text_xs().child(count.to_string()))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.snippets.category = category.clone();
                         app.snippets.trash = trash;
@@ -49,10 +62,16 @@ impl GuiApp {
                     })),
             );
         }
+        let mut actions = v_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(colors().line));
         if let Some((old, input)) = &p.category_edit {
             let old = old.clone();
             let field = input.clone();
-            list = list.child(private_input(input, cx)).child(
+            actions = actions.child(private_input(input, cx)).child(
                 h_flex()
                     .gap_1()
                     .child(
@@ -94,7 +113,7 @@ impl GuiApp {
             );
         } else {
             for (id, label, old) in [
-                ("add-cat", "＋ 新增分类", String::new()),
+                ("add-cat", "新增分类", String::new()),
                 (
                     "rename-cat",
                     "重命名",
@@ -104,37 +123,52 @@ impl GuiApp {
                 if id == "rename-cat" && old.is_empty() {
                     continue;
                 }
-                list = list.child(Button::new(id).small().outline().label(label).on_click(
-                    cx.listener(move |app, _, window, cx| {
-                        let input = field(old.clone(), "分类名称", false, window, cx);
-                        input.update(cx, |s, cx| s.focus(window, cx));
-                        app.snippets.category_edit = Some((old.clone(), input));
-                        cx.notify();
-                    }),
-                ));
+                actions = actions.child(
+                    Button::new(id)
+                        .small()
+                        .ghost()
+                        .when(id == "add-cat", |b| b.icon(IconName::Plus))
+                        .label(label)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let input = field(old.clone(), "分类名称", false, window, cx);
+                            input.update(cx, |s, cx| s.focus(window, cx));
+                            app.snippets.category_edit = Some((old.clone(), input));
+                            cx.notify();
+                        })),
+                );
             }
             if let Some(name) = p.category.clone().filter(|n| !n.is_empty()) {
                 let mut row = h_flex().gap_1();
-                for (id, label, delta) in [("up-cat", "↑", -1isize), ("down-cat", "↓", 1)] {
+                for (id, icon, label, delta) in [
+                    ("up-cat", IconName::ArrowUp, "上移分类", -1isize),
+                    ("down-cat", IconName::ArrowDown, "下移分类", 1),
+                ] {
                     let name = name.clone();
-                    row = row.child(Button::new(id).small().ghost().label(label).on_click(
-                        cx.listener(move |app, _, _, cx| {
-                            app.change_snippets(
-                                |l| {
-                                    if let Some(i) = l.categories.iter().position(|n| n == &name) {
-                                        let j = i.saturating_add_signed(delta);
-                                        if j < l.categories.len() {
-                                            l.categories.swap(i, j);
+                    row = row.child(
+                        Button::new(id)
+                            .small()
+                            .ghost()
+                            .icon(icon)
+                            .tooltip(label)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.change_snippets(
+                                    |l| {
+                                        if let Some(i) =
+                                            l.categories.iter().position(|n| n == &name)
+                                        {
+                                            let j = i.saturating_add_signed(delta);
+                                            if j < l.categories.len() {
+                                                l.categories.swap(i, j);
+                                            }
                                         }
-                                    }
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
-                    ));
+                                        Ok(())
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
                 }
-                list = list.child(
+                actions = actions.child(
                     row.child(
                         Button::new("del-cat")
                             .small()
@@ -150,8 +184,40 @@ impl GuiApp {
                 );
             }
         }
-        list.into_any_element()
+        v_flex()
+            .w(px(164.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(colors().panel))
+            .border_1()
+            .border_color(rgb(colors().line))
+            .rounded_lg()
+            .child(muted("分类").px_4().pt_3().pb_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .id("snippet-categories")
+                    .overflow_y_scrollbar()
+                    .child(list.px_2().py_1()),
+            )
+            .child(actions)
+            .into_any_element()
     }
+
+    fn change_entry(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut Entry)) {
+        self.change_snippets(
+            |library| {
+                let Some(entry) = library.entries.get_mut(id) else {
+                    anyhow::bail!("文本已变更，请刷新后重试");
+                };
+                change(entry);
+                Ok(())
+            },
+            cx,
+        );
+    }
+
     pub(super) fn snippet_cards(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.snippets;
         let q = p
@@ -178,48 +244,73 @@ impl GuiApp {
             })
             .collect();
         entries.sort_by_key(|(_, e)| std::cmp::Reverse((e.pinned, e.modified)));
-        let mut list = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .gap_2()
-            .id("snippet-list")
-            .overflow_y_scrollbar();
+        let mut list = v_flex().gap_3();
         if entries.is_empty() {
             list = list.child(
-                muted(if !q.is_empty() {
-                    "没有匹配的文本"
-                } else if p.trash {
-                    "回收站为空"
-                } else {
-                    "暂无文本，点击右上角新增"
-                })
-                .p_4(),
+                v_flex()
+                    .items_center()
+                    .gap_3()
+                    .py_8()
+                    .child(
+                        Icon::new(if q.is_empty() {
+                            IconName::Inbox
+                        } else {
+                            IconName::Search
+                        })
+                        .size_6()
+                        .text_color(rgb(colors().muted)),
+                    )
+                    .child(muted(if !q.is_empty() {
+                        "没有匹配的文本，试试其他关键词"
+                    } else if p.trash {
+                        "回收站为空"
+                    } else {
+                        "这里还没有文本，点击右上角新增"
+                    })),
             );
         }
         for (id, e) in entries.iter().take(p.limit) {
-            let mut row = h_flex().gap_1().child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if e.title.is_empty() {
-                        "无标题".into()
-                    } else {
-                        e.title.clone()
-                    }),
-            );
+            let mut row = h_flex()
+                .gap_2()
+                .when(e.pinned && !e.deleted, |d| {
+                    d.child(
+                        Icon::new(IconName::ArrowUp)
+                            .size_4()
+                            .text_color(rgb(colors().accent)),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if e.title.is_empty() {
+                            "无标题".into()
+                        } else {
+                            e.title.clone()
+                        }),
+                );
             if !e.category.is_empty() {
-                row = row.child(muted(e.category.clone()).max_w(px(112.)).truncate());
+                row = row.child(
+                    muted(e.category.clone())
+                        .max_w(px(92.))
+                        .truncate()
+                        .text_xs()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(colors().canvas)),
+                );
             }
             if !e.deleted {
                 let key = (*id).clone();
                 row = row.child(
                     Button::new(SharedString::from(format!("copy-{id}")))
                         .small()
-                        .outline()
-                        .label("复制全部")
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip("复制全部")
                         .on_click(cx.listener(move |app, _, _, cx| {
                             if let Some(e) = app
                                 .snippets
@@ -249,34 +340,51 @@ impl GuiApp {
                         })),
                 );
             }
-            for (action, label) in [
-                ("pin", if e.pinned { "取消置顶" } else { "置顶" }),
-                ("delete", if e.deleted { "恢复" } else { "删除" }),
-            ] {
-                if e.deleted && action == "pin" {
-                    continue;
-                }
-                let key = (*id).clone();
+            let key = (*id).clone();
+            if e.deleted {
                 row = row.child(
-                    Button::new(SharedString::from(format!("{action}-{id}")))
+                    Button::new(SharedString::from(format!("restore-{id}")))
                         .small()
                         .ghost()
-                        .label(label)
+                        .icon(IconName::Undo2)
+                        .label("恢复")
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.change_snippets(
-                                |l| {
-                                    if let Some(e) = l.entries.get_mut(&key) {
-                                        if action == "pin" {
-                                            e.pinned = !e.pinned;
-                                        } else {
-                                            e.deleted = !e.deleted;
-                                        }
-                                    }
-                                    Ok(())
-                                },
-                                cx,
-                            );
+                            app.change_entry(&key, cx, |entry| entry.deleted = false);
                         })),
+                );
+            } else {
+                let view = cx.weak_entity();
+                let scope = p.scope.clone();
+                let pinned = e.pinned;
+                let item = move |label: &'static str, delete: bool| {
+                    let key = key.clone();
+                    let view = view.clone();
+                    let scope = scope.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |app, cx| {
+                                if app.snippets.scope == scope {
+                                    app.change_entry(&key, cx, |entry| {
+                                        if delete {
+                                            entry.deleted = true;
+                                        } else {
+                                            entry.pinned = !pinned;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    })
+                };
+                row = row.child(
+                    Button::new(SharedString::from(format!("more-{id}")))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Ellipsis)
+                        .dropdown_menu_with_anchor(gpui::Corner::TopRight, move |menu, _, _| {
+                            menu.item(item(if pinned { "取消置顶" } else { "置顶" }, false))
+                                .item(item("移至回收站", true))
+                        }),
                 );
             }
             let mut card = v_flex()
@@ -287,7 +395,12 @@ impl GuiApp {
                 .border_color(rgb(colors().line))
                 .rounded_lg()
                 .flex_shrink_0()
-                .child(row);
+                .child(
+                    row.pb_2()
+                        .mb_1()
+                        .border_b_1()
+                        .border_color(rgb(colors().line)),
+                );
             let expanded = p.expanded.contains(*id);
             for (i, line) in e.body.lines().enumerate() {
                 if i == 6 && !expanded {
@@ -323,8 +436,16 @@ impl GuiApp {
                     })),
             );
         }
-        list.into_any_element()
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .id("snippet-list")
+            .overflow_y_scrollbar()
+            .child(list)
+            .into_any_element()
     }
+
     fn snippet_line(&self, key: String, line: &str, cx: &mut Context<Self>) -> AnyElement {
         if line.trim().is_empty() {
             return div().h(px(16.)).into_any_element();
