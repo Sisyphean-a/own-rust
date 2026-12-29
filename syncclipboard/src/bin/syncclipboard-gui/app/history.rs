@@ -23,12 +23,9 @@ use syncclipboard::core::model::{
     HistoryQueryDto, HistoryRecordUpdateDto, ProfileType, ProfileTypeFilter,
 };
 
-use super::super::theme::{CANVAS, DANGER, LINE, MUTED, TEXT, card, heading, muted};
+use super::super::theme::{card, colors, heading, muted};
 use super::GuiApp;
 use super::desktop::DesktopSession;
-
-const ROW_HOVER: u32 = 0x202a35;
-const ROW_HOVER_LINE: u32 = 0x344253;
 
 struct HistoryInputs {
     search: Entity<InputState>,
@@ -468,10 +465,10 @@ impl GuiApp {
                     .py_2()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(0x5a3038))
-                    .bg(rgb(0x24191f))
+                    .border_color(rgb(colors().danger))
+                    .bg(rgb(colors().danger_bg))
                     .text_sm()
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(colors().danger))
                     .child(error),
             );
         }
@@ -498,7 +495,7 @@ impl GuiApp {
                             div()
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(colors().text))
                                 .child("本页没有匹配的记录"),
                         )
                         .child(muted("可调整筛选条件，或复制内容后刷新。")),
@@ -555,7 +552,7 @@ impl GuiApp {
             .gap_3()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(colors().line))
             .child(muted(format!(
                 "本页 {} 条 · 最近使用优先",
                 self.history.records.len()
@@ -569,7 +566,7 @@ impl GuiApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(colors().muted))
                             .child(format!("第 {} 页", self.history.filter_page)),
                     )
                     .child(next),
@@ -608,16 +605,16 @@ impl GuiApp {
             div()
                 .id(("history-type-tile", record.id as u64))
                 .w(px(64.0))
-                .h(px(44.0))
+                .h(px(30.0))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_md()
-                .bg(rgb(CANVAS))
+                .bg(rgb(colors().canvas))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(colors().line))
                 .on_click(
                     cx.listener(move |app: &mut GuiApp, _: &ClickEvent, _window, cx| {
                         app.open_history_detail(record_id);
@@ -627,7 +624,7 @@ impl GuiApp {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(colors().muted))
                         .child(profile_label(record.profile_type)),
                 )
         };
@@ -639,7 +636,7 @@ impl GuiApp {
         } else {
             raw
         };
-        let mut meta: Vec<String> = vec![activity_time(record)];
+        let mut meta = Vec::new();
         if record.starred {
             meta.push("已收藏".into());
         }
@@ -651,7 +648,7 @@ impl GuiApp {
         {
             meta.push(tags.join("、"));
         }
-        if title.is_some() {
+        if title.is_some() && !record.text.trim().is_empty() {
             meta.push(record.text.replace(['\n', '\r'], " "));
         }
         let summary = v_flex()
@@ -664,19 +661,24 @@ impl GuiApp {
                 div()
                     .w_full()
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_sm()
-                    .text_color(rgb(if record.is_deleted { MUTED } else { TEXT }))
+                    .text_color(rgb(if record.is_deleted {
+                        colors().muted
+                    } else {
+                        colors().text
+                    }))
                     .child(name),
             )
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(meta.join("  ·  ")),
-            )
+            .when(!meta.is_empty(), |summary| {
+                summary.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(colors().muted))
+                        .child(meta.join("  ·  ")),
+                )
+            })
             .on_click(
                 cx.listener(move |app: &mut GuiApp, _: &ClickEvent, _window, cx| {
                     app.open_history_detail(record_id);
@@ -692,9 +694,9 @@ impl GuiApp {
                         .px_2()
                         .py_0p5()
                         .rounded_full()
-                        .bg(rgb(0x352028))
+                        .bg(rgb(colors().danger_bg))
                         .text_xs()
-                        .text_color(rgb(DANGER))
+                        .text_color(rgb(colors().danger))
                         .child("已删除"),
                 )
                 .child(
@@ -739,8 +741,12 @@ impl GuiApp {
             .px_3()
             .py_1()
             .border_b_1()
-            .border_color(rgb(LINE))
-            .hover(|style| style.bg(rgb(ROW_HOVER)).border_color(rgb(ROW_HOVER_LINE)))
+            .border_color(rgb(colors().line))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors().hover))
+                    .border_color(rgb(colors().input))
+            })
             .child(media)
             .child(summary)
             .child(actions)
@@ -840,7 +846,7 @@ impl GuiApp {
                         .min_w_0()
                         .whitespace_normal()
                         .text_sm()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(colors().text))
                         .child(record.text.clone()),
                 );
             }
@@ -863,7 +869,7 @@ impl GuiApp {
                 div()
                     .w_full()
                     .text_sm()
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(colors().danger))
                     .child(error),
             );
         }
@@ -957,9 +963,21 @@ impl GuiApp {
             .min_h_0()
             .max_w(px(880.0))
             .child(header)
-            .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(rgb(LINE)))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .flex_shrink_0()
+                    .bg(rgb(colors().line)),
+            )
             .child(detail_scroll)
-            .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(rgb(LINE)))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .flex_shrink_0()
+                    .bg(rgb(colors().line)),
+            )
             .child(actions);
 
         v_flex()
@@ -1020,7 +1038,7 @@ impl GuiApp {
                     .w_full()
                     .whitespace_normal()
                     .text_sm()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(colors().text))
                     .child(message),
             )
             .child(

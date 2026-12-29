@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    InitCommonControlsEx, ODS_SELECTED,
+    DRAWITEMSTRUCT, EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    ODS_SELECTED, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
@@ -32,12 +32,15 @@ use super::paste::{PasteTarget, PendingPaste};
 use super::position::{PANEL_SIZE, detail_bounds, place_at_cursor, work_area};
 use super::store::{Entry, Kind, Store};
 use super::thumbnails::{Thumbnail, Thumbnails};
+use crate::theme::colors;
 
 const CLASS: PCWSTR = w!("SyncClipboard.QuickHistory");
 const SEARCH: u16 = 1;
 const LIST: u16 = 2;
 const PASTE: u16 = 3;
 const CLOSE: u16 = 4;
+const SEARCH_LABEL: u16 = 5;
+const EMPTY: u16 = 6;
 const ROW: i32 = 45;
 const TITLE: i32 = 26;
 
@@ -56,6 +59,7 @@ pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
         unsafe { InitCommonControlsEx(&controls) }.as_bool(),
         "无法初始化原生面板控件"
     );
+    crate::theme::load(root)?;
     let target = PasteTarget::new(HWND(window as *mut _))?;
     let database = super::db_path(root);
     let store = Store::open(&database)?;
@@ -107,16 +111,25 @@ pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
             None,
         )
     }?;
+    let empty = child(main, w!("STATIC"), w!(""), EMPTY, WINDOW_STYLE(0))?;
     let list = child(
         main,
         w!("LISTBOX"),
         w!(""),
         LIST,
         WS_VSCROLL
+            | WS_CLIPSIBLINGS
             | WS_TABSTOP
             | WINDOW_STYLE(
                 (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32,
             ),
+    )?;
+    let search_label = child(
+        main,
+        w!("STATIC"),
+        w!("搜索"),
+        SEARCH_LABEL,
+        WINDOW_STYLE(0),
     )?;
     let search = child(
         main,
@@ -125,7 +138,19 @@ pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
         SEARCH,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
     )?;
-    let paste = child(main, w!("BUTTON"), w!("粘贴"), PASTE, WS_TABSTOP)?;
+    if colors().dark {
+        unsafe {
+            SetWindowTheme(list, w!("DarkMode_Explorer"), None)?;
+            SetWindowTheme(search, w!("DarkMode_CFD"), None)?;
+        }
+    }
+    let paste = child(
+        main,
+        w!("BUTTON"),
+        w!("粘贴"),
+        PASTE,
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+    )?;
     let close = child(
         main,
         w!("BUTTON"),
@@ -149,19 +174,13 @@ pub fn run_panel(root: &Path, window: isize, cursor: [i32; 2]) -> Result<()> {
             None,
         )
     }?;
-    send(
-        search,
-        EM_SETCUEBANNER,
-        1,
-        w!("搜索文本或文件名…").0 as isize,
-    );
-    let empty = child(list, w!("STATIC"), w!(""), 0, WINDOW_STYLE(0))?;
 
     let state = Box::new(WindowState {
         main,
         panel: RefCell::new(Panel {
             main,
             tooltip,
+            search_label,
             search,
             list,
             paste,
@@ -249,6 +268,28 @@ unsafe extern "system" fn window_proc(
         if msg == WM_NCHITTEST && window != state.main {
             return LRESULT(HTTRANSPARENT as isize);
         }
+        if matches!(
+            msg,
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC
+        ) {
+            let dc = HDC(wparam.0 as *mut _);
+            let c = colors();
+            let (bg, fg) = if msg == WM_CTLCOLORSTATIC {
+                match unsafe { GetDlgCtrlID(HWND(lparam.0 as *mut _)) } as u16 {
+                    SEARCH_LABEL => (c.canvas, c.muted),
+                    EMPTY => (c.panel, c.muted),
+                    _ => (c.canvas, c.danger),
+                }
+            } else {
+                (c.panel, c.text)
+            };
+            unsafe {
+                let _ = SetTextColor(dc, rgb(fg));
+                let _ = SetBkColor(dc, rgb(bg));
+                let _ = SetDCBrushColor(dc, rgb(bg));
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
+        }
         if msg == WM_PAINT {
             let mut paint = PAINTSTRUCT::default();
             let dc = unsafe { BeginPaint(window, &mut paint) };
@@ -258,13 +299,13 @@ unsafe extern "system" fn window_proc(
             let _ = unsafe { EndPaint(window, &paint) };
             return LRESULT(0);
         }
-        if msg == WM_DRAWITEM && matches!(wparam.0 as u16, LIST | CLOSE) {
+        if msg == WM_DRAWITEM && matches!(wparam.0 as u16, LIST | CLOSE | PASTE) {
             let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
             if let Ok(panel) = state.panel.try_borrow() {
                 if wparam.0 as u16 == LIST {
                     panel.draw_row(item);
                 } else {
-                    panel.draw_close(item);
+                    panel.draw_button(item, wparam.0 as u16 == PASTE);
                 }
             }
             return LRESULT(1);
@@ -277,7 +318,9 @@ unsafe extern "system" fn window_proc(
                     panel.command(wparam.0 as u16, (wparam.0 >> 16) as u16);
                     return LRESULT(0);
                 }
+                WM_MOVE | WM_ENTERSIZEMOVE => panel.clear_hover(),
                 WM_SIZE => {
+                    panel.clear_hover();
                     panel.layout();
                     return LRESULT(0);
                 }
@@ -327,6 +370,7 @@ struct Panel {
     main: HWND,
     tooltip: HWND,
     list: HWND,
+    search_label: HWND,
     search: HWND,
     paste: HWND,
     close: HWND,
@@ -381,6 +425,7 @@ impl Panel {
         ensure!(!font.is_invalid(), "无法创建本地面板字体");
         let previous = std::mem::replace(&mut self.font, font);
         for control in [
+            self.search_label,
             self.search,
             self.list,
             self.paste,
@@ -410,15 +455,24 @@ impl Panel {
         };
         let field_y = (bounds.bottom - footer - error_height).max(header);
         let paste_width = unit(45);
+        let label_width = unit(35);
+
         let pos = |control: HWND, x: i32, y: i32, width: i32, height: i32| {
             let _ = unsafe { MoveWindow(control, x, y, width.max(1), height.max(1), true) };
         };
         pos(self.close, bounds.right - unit(29), 1, unit(27), header - 2);
         pos(self.list, 0, header, bounds.right, field_y - header);
         pos(
+            self.search_label,
+            margin,
+            field_y + margin + unit(2),
+            label_width,
+            unit(21),
+        );
+        pos(
             self.empty,
             margin,
-            unit(20),
+            header + unit(20),
             bounds.right - 2 * margin,
             unit(26),
         );
@@ -431,9 +485,9 @@ impl Panel {
         );
         pos(
             self.search,
-            margin,
+            margin + label_width,
             field_y + margin,
-            bounds.right - 3 * margin - paste_width,
+            bounds.right - 3 * margin - paste_width - label_width,
             unit(23),
         );
         pos(
@@ -748,9 +802,21 @@ impl Panel {
         };
         let mut panel = RECT::default();
         unsafe { GetWindowRect(self.main, &mut panel)? };
+        let Some(bounds) = detail_bounds(
+            detail.cursor,
+            detail.work,
+            panel,
+            size,
+            px(self.main, 8),
+            self.detail_padding(),
+        ) else {
+            // 没有面板外的可用区域时，连加载提示也不能挡住列表。
+            let _ = unsafe { ShowWindow(self.tooltip, SW_HIDE) };
+            return Ok(());
+        };
         resize(
             self.tooltip,
-            detail_bounds(detail.cursor, detail.work, panel, size, px(self.main, 8)),
+            bounds,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )?;
         let _ = unsafe { InvalidateRect(Some(self.tooltip), None, false) };
@@ -767,9 +833,9 @@ impl Panel {
 
     fn paint(&self, window: HWND, dc: HDC) {
         let mut bounds = client_rect(window);
-        fill(dc, bounds, rgb(238, 238, 238));
+        let c = colors();
         if window == self.tooltip {
-            fill(dc, bounds, rgb(255, 255, 255));
+            fill(dc, bounds, rgb(c.panel));
             bounds.left += px(self.main, 8);
             bounds.top += px(self.main, 7);
             bounds.right -= px(self.main, 8);
@@ -782,7 +848,7 @@ impl Panel {
                         self.font,
                         error,
                         bounds,
-                        rgb(30, 30, 30),
+                        rgb(c.text),
                         DT_WORDBREAK | DT_NOPREFIX,
                     ),
                     None => draw_text(
@@ -790,7 +856,7 @@ impl Panel {
                         self.font,
                         "正在读取预览…",
                         bounds,
-                        rgb(90, 90, 90),
+                        rgb(c.muted),
                         DT_NOPREFIX,
                     ),
                 },
@@ -799,12 +865,13 @@ impl Panel {
                     self.font,
                     text,
                     bounds,
-                    rgb(30, 30, 30),
+                    rgb(c.text),
                     DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
                 ),
                 None => (),
             }
         } else {
+            fill(dc, bounds, rgb(c.canvas));
             bounds.left += px(self.main, 8);
             bounds.bottom = px(self.main, TITLE);
             draw_text(
@@ -812,25 +879,35 @@ impl Panel {
                 self.font,
                 "本地剪贴板",
                 bounds,
-                rgb(60, 60, 60),
+                rgb(c.text),
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
         }
     }
 
-    fn draw_close(&self, item: &DRAWITEMSTRUCT) {
-        let background = if item.itemState.0 & ODS_SELECTED.0 != 0 {
-            rgb(219, 219, 219)
+    fn draw_button(&self, item: &DRAWITEMSTRUCT, paste: bool) {
+        let c = colors();
+        let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let (label, background, text) = if paste {
+            if self.entries.is_empty() {
+                ("粘贴", c.line, c.muted)
+            } else {
+                (
+                    "粘贴",
+                    if pressed { c.tint } else { c.accent },
+                    if pressed { c.accent } else { c.on_accent },
+                )
+            }
         } else {
-            rgb(238, 238, 238)
+            ("×", if pressed { c.line } else { c.canvas }, c.text)
         };
-        fill(item.hDC, item.rcItem, background);
+        fill(item.hDC, item.rcItem, rgb(background));
         draw_text(
             item.hDC,
             self.font,
-            "×",
+            label,
             item.rcItem,
-            rgb(38, 38, 38),
+            rgb(text),
             DT_SINGLELINE | DT_CENTER | DT_VCENTER,
         );
     }
@@ -842,15 +919,26 @@ impl Panel {
         let dc = item.hDC;
         let rect = item.rcItem;
         let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let c = colors();
         let background = if selected {
-            rgb(219, 232, 249)
+            c.tint
         } else if item.itemID.is_multiple_of(2) {
-            rgb(255, 255, 255)
+            c.panel
         } else {
-            rgb(245, 245, 245)
+            c.alternate
         };
-        fill(dc, rect, background);
+        fill(dc, rect, rgb(background));
         let pad = |n| px(self.main, n);
+        if selected {
+            fill(
+                dc,
+                RECT {
+                    right: rect.left + pad(3),
+                    ..rect
+                },
+                rgb(c.accent),
+            );
+        }
         let gutter = rect.left + pad(23);
         draw_text(
             dc,
@@ -860,7 +948,7 @@ impl Panel {
                 right: gutter,
                 ..rect
             },
-            rgb(105, 105, 105),
+            rgb(if selected { c.accent } else { c.muted }),
             DT_SINGLELINE | DT_CENTER | DT_VCENTER,
         );
         fill(
@@ -870,7 +958,7 @@ impl Panel {
                 right: gutter + 1,
                 ..rect
             },
-            rgb(218, 218, 218),
+            rgb(c.line),
         );
         let mut left = gutter + pad(9);
         let icon_extent = px(self.main, 16);
@@ -909,7 +997,7 @@ impl Panel {
                 right: rect.right - pad(9),
                 ..rect
             },
-            rgb(26, 26, 26),
+            rgb(c.text),
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
     }
@@ -1061,8 +1149,8 @@ fn resize(window: HWND, rc: RECT, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
     }?)
 }
 
-fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
-    COLORREF(r | (g << 8) | (b << 16))
+fn rgb(value: u32) -> COLORREF {
+    COLORREF(value.swap_bytes() >> 8)
 }
 fn fill(dc: HDC, rect: RECT, color: COLORREF) {
     let brush = unsafe { CreateSolidBrush(color) };

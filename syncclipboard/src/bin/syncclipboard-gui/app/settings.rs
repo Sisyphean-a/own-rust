@@ -23,9 +23,7 @@ use syncclipboard::client::desktop::Feedback;
 
 use tasks::{SettingsAction, save_settings, test_remote_connection};
 
-use super::super::theme::{
-    ACCENT, DANGER, LINE, MUTED, PANEL, TEXT, TINT, WARNING, card, heading, muted,
-};
+use super::super::theme::{card, colors, heading, muted};
 use super::GuiApp;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,7 +320,11 @@ fn field(label: &'static str, control: impl IntoElement) -> Div {
 fn feedback_line(feedback: &Feedback) -> Div {
     div()
         .text_sm()
-        .text_color(rgb(if feedback.error { DANGER } else { ACCENT }))
+        .text_color(rgb(if feedback.error {
+            colors().danger
+        } else {
+            colors().accent
+        }))
         .child(feedback.text.clone())
 }
 
@@ -395,13 +397,13 @@ impl GuiApp {
             .rounded_lg()
             .cursor_pointer()
             .when(selected, |this| {
-                this.bg(rgb(TINT))
-                    .text_color(rgb(ACCENT))
+                this.bg(rgb(colors().tint))
+                    .text_color(rgb(colors().accent))
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!selected, |this| {
-                this.text_color(rgb(MUTED))
-                    .hover(|style| style.bg(rgb(LINE)).text_color(rgb(TEXT)))
+                this.text_color(rgb(colors().muted))
+                    .hover(|style| style.bg(rgb(colors().line)).text_color(rgb(colors().text)))
             })
             .child(Icon::new(icon).size_4())
             .child(label)
@@ -535,7 +537,7 @@ impl GuiApp {
             let mut s3 = v_flex()
                 .gap_3()
                 .border_t_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(colors().line))
                 .pt_3()
                 .mt_1()
                 .child(heading("S3 存储"));
@@ -609,7 +611,7 @@ impl GuiApp {
             network = network.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(WARNING))
+                    .text_color(rgb(colors().warning))
                     .child("已关闭服务器证书验证"),
             );
         }
@@ -701,7 +703,7 @@ impl GuiApp {
             let local = v_flex()
                 .gap_2()
                 .border_t_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(colors().line))
                 .pt_3()
                 .child(heading("本地快捷剪贴板"))
                 .child(
@@ -729,7 +731,7 @@ impl GuiApp {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(WARNING))
+                                .text_color(rgb(colors().warning))
                                 .child("暂时无法读取节省空间"),
                         )
                         .into_any_element(),
@@ -758,7 +760,7 @@ impl GuiApp {
                 v_flex()
                     .gap_2()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(colors().line))
                     .pt_3()
                     .child(heading("桌面行为"))
                     .child(
@@ -819,8 +821,8 @@ impl GuiApp {
             .py_3()
             .rounded_xl()
             .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL));
+            .border_color(rgb(colors().line))
+            .bg(rgb(colors().panel));
         if let Some(feedback) = &self.settings.settings_feedback {
             footer = footer.child(feedback_line(feedback));
         }

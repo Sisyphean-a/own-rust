@@ -100,26 +100,49 @@ pub(super) fn detail_bounds(
     panel: RECT,
     [width, height]: [i32; 2],
     gap: i32,
-) -> RECT {
-    let width = width.min(work.right - work.left);
-    let height = height.min(work.bottom - work.top);
-    let right = panel.right + gap;
-    let left = panel.left - gap - width;
-    let x = if right + width <= work.right {
-        right
-    } else if left >= work.left {
-        left
-    } else {
-        next_to(cursor.x, work.left, work.right, width, gap)
+    padding: i32,
+) -> Option<RECT> {
+    // 只在面板外的四块区域中选取最大等比预览。边框和内边距不参与缩放。
+    let (w, h) = (width - padding, height - padding);
+    let mut best = None;
+    let mut best_scale = 0.0;
+    for region in [
+        RECT {
+            left: (panel.right + gap).max(work.left),
+            ..work
+        },
+        RECT {
+            right: (panel.left - gap).min(work.right),
+            ..work
+        },
+        RECT {
+            top: (panel.bottom + gap).max(work.top),
+            ..work
+        },
+        RECT {
+            bottom: (panel.top - gap).min(work.bottom),
+            ..work
+        },
+    ] {
+        let scale = (f64::from(region.right - region.left - padding) / f64::from(w))
+            .min(f64::from(region.bottom - region.top - padding) / f64::from(h))
+            .min(1.0);
+        if scale <= best_scale {
+            continue;
+        }
+        let width = (f64::from(w) * scale).round() as i32 + padding;
+        let height = (f64::from(h) * scale).round() as i32 + padding;
+        let left = next_to(cursor.x, region.left, region.right, width, gap);
+        let top = next_to(cursor.y, region.top, region.bottom, height, gap);
+        best = Some(RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        });
+        best_scale = scale;
     }
-    .clamp(work.left, work.right - width);
-    let y = next_to(cursor.y, work.top, work.bottom, height, gap);
-    RECT {
-        left: x,
-        top: y,
-        right: x + width,
-        bottom: y + height,
-    }
+    best
 }
 
 fn next_to(cursor: i32, start: i32, end: i32, size: i32, gap: i32) -> i32 {
@@ -188,5 +211,43 @@ mod tests {
         };
         let placed = panel_bounds(POINT { x: -500, y: 25 }, work, 192);
         assert_eq!(placed, work);
+    }
+
+    #[test]
+    fn previews_stay_outside_the_panel_and_inside_the_work_area() {
+        let work = RECT {
+            left: -1000,
+            top: 0,
+            right: 0,
+            bottom: 800,
+        };
+        let panel = RECT {
+            left: -685,
+            top: 200,
+            right: -315,
+            bottom: 600,
+        };
+        let cursor = POINT { x: -500, y: 400 };
+        let place = |size| detail_bounds(cursor, work, panel, size, 8, 18).unwrap();
+        let wide = place([1918, 518]);
+        let tall = place([518, 1918]);
+        let small = place([200, 120]);
+        for r in [wide, tall, small] {
+            assert!(r.left >= work.left && r.right <= work.right);
+            assert!(r.top >= work.top && r.bottom <= work.bottom);
+            assert!(
+                r.right <= panel.left
+                    || r.left >= panel.right
+                    || r.bottom <= panel.top
+                    || r.top >= panel.bottom
+            );
+        }
+        assert!(wide.top >= panel.bottom || wide.bottom <= panel.top);
+        assert!(tall.left >= panel.right || tall.right <= panel.left);
+        assert_eq!(
+            (small.right - small.left, small.bottom - small.top),
+            (200, 120)
+        );
+        assert!(detail_bounds(cursor, work, work, [200, 120], 8, 18).is_none());
     }
 }

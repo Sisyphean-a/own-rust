@@ -4,7 +4,7 @@ mod history;
 mod overview;
 mod settings;
 
-use super::theme::{ACCENT, CANVAS, LINE, MUTED, PANEL, TEXT, TINT, badge, muted};
+use super::theme::{badge, colors, muted};
 use desktop::DesktopSession;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, Render, ScrollHandle, Timer, Window, div, prelude::*,
@@ -168,9 +168,9 @@ impl GuiApp {
             .w(px(if compact { 64. } else { 184. }))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(0x151b22))
+            .bg(rgb(colors().panel))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(colors().line))
             .p_3()
             .gap_1()
             .child(
@@ -184,8 +184,8 @@ impl GuiApp {
                             .justify_center()
                             .size(px(32.))
                             .rounded_lg()
-                            .bg(rgb(LINE))
-                            .text_color(rgb(TEXT))
+                            .bg(rgb(colors().accent))
+                            .text_color(rgb(colors().on_accent))
                             .child(
                                 v_flex()
                                     .items_center()
@@ -214,7 +214,7 @@ impl GuiApp {
                             cx.stop_propagation();
                         }
                     }))
-                    .focus(|s| s.border_2().border_color(rgb(ACCENT)))
+                    .focus(|s| s.border_2().border_color(rgb(colors().accent)))
                     .h(px(36.))
                     .px_3()
                     .gap_3()
@@ -226,20 +226,45 @@ impl GuiApp {
                         })
                     })
                     .when(active, |d| {
-                        d.bg(rgb(TINT))
-                            .text_color(rgb(ACCENT))
+                        d.bg(rgb(colors().tint))
+                            .text_color(rgb(colors().accent))
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(!active, |d| {
-                        d.text_color(rgb(MUTED))
-                            .hover(|s| s.bg(rgb(LINE)).text_color(rgb(TEXT)))
+                        d.text_color(rgb(colors().muted))
+                            .hover(|s| s.bg(rgb(colors().line)).text_color(rgb(colors().text)))
                     })
                     .child(Icon::new(tab.icon()).size_5())
                     .when(!compact, |d| d.child(tab.title()))
                     .on_click(cx.listener(move |app, _, _, cx| app.navigate(tab, cx))),
             );
         }
-        side
+        let (icon, label) = if colors().dark {
+            (IconName::Sun, "切换到浅色")
+        } else {
+            (IconName::Moon, "切换到深色")
+        };
+        side.child(div().flex_1()).child(
+            Button::new("switch-theme")
+                .ghost()
+                .icon(icon)
+                .when(!compact, |b| b.label(label))
+                .tooltip(label)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    if let Err(error) = crate::theme::toggle(&app.paths.root, cx) {
+                        use gpui_component::{WindowExt, notification::Notification};
+                        window.push_notification(
+                            Notification::error(format!("无法保存主题：{error}")),
+                            cx,
+                        );
+                        return;
+                    }
+                    #[cfg(windows)]
+                    crate::native_window::refresh_titlebar(window);
+                    window.refresh();
+                    cx.notify();
+                })),
+        )
     }
     fn ui_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let search = self.log_search.get_or_insert_with(|| {
@@ -262,7 +287,7 @@ impl GuiApp {
             .overflow_y_scroll()
             .track_scroll(&self.log_scroll)
             .rounded_lg()
-            .bg(rgb(PANEL));
+            .bg(rgb(colors().panel));
         let mut count = 0;
         let query = query.trim();
         for (ix, entry) in logs.iter().enumerate() {
@@ -294,8 +319,8 @@ impl GuiApp {
                     .text_size(px(13.))
                     .gap_3()
                     .border_b_1()
-                    .border_color(rgb(LINE))
-                    .hover(|d| d.bg(rgb(LINE)))
+                    .border_color(rgb(colors().line))
+                    .hover(|d| d.bg(rgb(colors().line)))
                     .child(muted(entry.time.clone()).flex_shrink_0())
                     .child(body)
                     .child(Clipboard::new(("copy-log", ix)).value(line)),
@@ -395,8 +420,8 @@ impl Render for GuiApp {
         h_flex()
             .relative()
             .size_full()
-            .bg(rgb(CANVAS))
-            .text_color(rgb(TEXT))
+            .bg(rgb(colors().canvas))
+            .text_color(rgb(colors().text))
             .text_sm()
             .child(self.sidebar(compact, cx))
             .child(
@@ -411,7 +436,7 @@ impl Render for GuiApp {
                             .gap_4()
                             .flex_shrink_0()
                             .border_b_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(colors().line))
                             .child(
                                 div()
                                     .text_size(px(15.))
@@ -431,9 +456,9 @@ impl Render for GuiApp {
                             .h(px(32.))
                             .px_4()
                             .gap_3()
-                            .bg(rgb(PANEL))
+                            .bg(rgb(colors().panel))
                             .border_t_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(colors().line))
                             .child(badge(
                                 state.status.label(),
                                 overview::status_color(state.status),

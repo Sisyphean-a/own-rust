@@ -105,6 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    theme::load(&paths.root)?;
     let config = ClientConfig::load(&paths)?;
     let app = GuiApp::new(paths, config, no_proxy)?;
     Application::new()

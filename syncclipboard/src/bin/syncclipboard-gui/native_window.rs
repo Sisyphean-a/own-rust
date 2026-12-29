@@ -1,16 +1,24 @@
-use super::theme::{PANEL, TEXT};
+use super::theme::colors;
+use windows::Win32::Foundation::HWND;
+
+fn window_handle(cc: &gpui::Window) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(cc).ok()?.as_raw() else {
+        return None;
+    };
+    Some(HWND(handle.hwnd.get() as *mut std::ffi::c_void))
+}
+
+pub(super) fn refresh_titlebar(window: &gpui::Window) {
+    if let Some(hwnd) = window_handle(window) {
+        install_native_titlebar(hwnd);
+    }
+}
 
 pub(super) fn configure_native_window(cc: &gpui::Window, cx: &mut gpui::App) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
-
-    let Ok(handle) = HasWindowHandle::window_handle(cc) else {
+    let Some(hwnd) = window_handle(cc) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
     install_native_titlebar(hwnd);
     // SetWindowPos 会同步回调 GPUI；等 open_window 释放应用借用后再调整。
     cx.spawn(async move |_| {
@@ -87,9 +95,9 @@ fn install_native_titlebar(hwnd: windows::Win32::Foundation::HWND) {
 
     let colorref = |color: u32| color.swap_bytes() >> 8;
     for (attribute, value) in [
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
-        (DWMWA_CAPTION_COLOR, colorref(PANEL)),
-        (DWMWA_TEXT_COLOR, colorref(TEXT)),
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(colors().dark)),
+        (DWMWA_CAPTION_COLOR, colorref(colors().panel)),
+        (DWMWA_TEXT_COLOR, colorref(colors().text)),
     ] {
         // 较旧的 Windows 不支持自定义标题栏颜色，仍可使用系统标题栏。
         if let Err(error) = unsafe {

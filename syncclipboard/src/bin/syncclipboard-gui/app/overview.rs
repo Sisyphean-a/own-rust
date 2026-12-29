@@ -1,6 +1,4 @@
-use super::super::theme::{
-    ACCENT, DANGER, LINE, MUTED, PANEL, TEXT, TINT, WARNING, card, heading, muted,
-};
+use super::super::theme::{card, colors, heading, muted};
 use super::{GuiApp, Tab};
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb};
 use gpui_component::{
@@ -18,10 +16,10 @@ use syncclipboard::client::{
 
 pub(super) fn status_color(status: Connection) -> u32 {
     match status {
-        Connection::Ready | Connection::Realtime => ACCENT,
-        Connection::Connecting | Connection::Polling => WARNING,
-        Connection::Failed => DANGER,
-        Connection::Stopped => MUTED,
+        Connection::Ready | Connection::Realtime => colors().accent,
+        Connection::Connecting | Connection::Polling => colors().warning,
+        Connection::Failed => colors().danger,
+        Connection::Stopped => colors().muted,
     }
 }
 impl GuiApp {
@@ -162,7 +160,7 @@ impl GuiApp {
                         .flex_shrink_0()
                         .size(px(48.))
                         .rounded_xl()
-                        .bg(rgb(TINT))
+                        .bg(rgb(colors().tint))
                         .text_color(rgb(color))
                         .child(Icon::new(IconName::Globe).large()),
                 )
@@ -175,7 +173,7 @@ impl GuiApp {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(15.))
-                                .text_color(rgb(if setup { TEXT } else { color }))
+                                .text_color(rgb(if setup { colors().text } else { color }))
                                 .child(if setup {
                                     "连接你的第一台服务器"
                                 } else {
@@ -200,7 +198,7 @@ impl GuiApp {
             summary = summary.child(
                 h_flex()
                     .gap_2()
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(colors().danger))
                     .child(div().flex_1().child(msg.clone()))
                     .child(Clipboard::new("copy-error").value(msg.clone())),
             );
@@ -208,15 +206,19 @@ impl GuiApp {
         if let Some(feedback) = &state.feedback {
             summary = summary.child(
                 div()
-                    .text_color(rgb(if feedback.error { DANGER } else { ACCENT }))
+                    .text_color(rgb(if feedback.error {
+                        colors().danger
+                    } else {
+                        colors().accent
+                    }))
                     .child(feedback.text.clone()),
             );
         }
         let mut table = v_flex()
             .rounded_xl()
             .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .border_color(rgb(colors().line))
+            .bg(rgb(colors().panel))
             .overflow_hidden()
             .flex_shrink_0();
         if state.transfers.is_empty() {
@@ -225,14 +227,14 @@ impl GuiApp {
                     .items_center()
                     .py_8()
                     .gap_3()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(colors().muted))
                     .child(Icon::new(IconName::Inbox).large())
                     .child("本次运行暂无传输记录"),
             );
         } else {
             table = table.child(
                 h_flex()
-                    .bg(rgb(0x202833))
+                    .bg(rgb(colors().hover))
                     .px_5()
                     .py_2()
                     .children(["时间", "方向", "类型"].map(|s| muted(s).flex_1())),
@@ -240,17 +242,17 @@ impl GuiApp {
             for (time, direction, kind) in &state.transfers {
                 let upload = direction.contains("上传");
                 let (icon, tone) = if upload {
-                    (IconName::ArrowUp, ACCENT)
+                    (IconName::ArrowUp, colors().success)
                 } else {
-                    (IconName::ArrowDown, 0x96baff)
+                    (IconName::ArrowDown, colors().accent)
                 };
                 table = table.child(
                     h_flex()
                         .px_5()
                         .py_2()
                         .border_t_1()
-                        .border_color(rgb(LINE))
-                        .hover(|s| s.bg(rgb(LINE)))
+                        .border_color(rgb(colors().line))
+                        .hover(|s| s.bg(rgb(colors().line)))
                         .child(muted(time.clone()).flex_1())
                         .child(
                             h_flex()

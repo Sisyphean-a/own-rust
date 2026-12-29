@@ -18,7 +18,7 @@ use syncclipboard::client::history::LocalRecord;
 use syncclipboard::core::model::ProfileType;
 use syncclipboard::core::profile::Profile;
 
-use super::super::super::theme::{ACCENT, CANVAS, DANGER, LINE, MUTED};
+use super::super::super::theme::colors;
 use super::super::GuiApp;
 
 // 只读当前页可见的本机图片；一次解码一张，翻页时释放不再使用的缓冲。
@@ -64,9 +64,9 @@ impl Content {
             .justify_center()
             .rounded_md()
             .overflow_hidden()
-            .bg(rgb(CANVAS))
+            .bg(rgb(colors().canvas))
             .border_1()
-            .border_color(rgb(LINE));
+            .border_color(rgb(colors().line));
         let existing = self.images.get(&record.hash).map(|result| match result {
             Ok(image) => Ok(image.clone()),
             Err(error) => Err(format!("{error:#}")),
@@ -102,7 +102,7 @@ impl Content {
                                 .px_2()
                                 .text_center()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(colors().muted))
                                 .child("无预览"),
                         )
                         .into_any_element()
@@ -117,7 +117,7 @@ impl Content {
                         .px_2()
                         .text_center()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(colors().muted))
                         .child("图片"),
                 )
                 .into_any_element();
@@ -147,7 +147,7 @@ impl Content {
                     .px_2()
                     .text_center()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(colors().muted))
                     .child("加载中…"),
             )
             .into_any_element()
@@ -231,20 +231,24 @@ impl Content {
                         row = row.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(DANGER))
+                                .text_color(rgb(colors().danger))
                                 .child(format!("复制失败：{error:#}")),
                         );
                     }
                     Ok(()) => {
-                        row =
-                            row.child(div().text_xs().text_color(rgb(ACCENT)).child("可直接粘贴"));
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(colors().accent))
+                                .child("可直接粘贴"),
+                        );
                     }
                 }
             } else if !available {
                 row = row.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(colors().muted))
                         .child("本机没有原件，暂时无法复制。"),
                 );
             }
@@ -299,7 +303,7 @@ pub(super) fn detail_image(
 ) -> AnyElement {
     if !has_source(record) {
         return div()
-            .text_color(rgb(MUTED))
+            .text_color(rgb(colors().muted))
             .child("本机暂无原图")
             .into_any_element();
     }
@@ -373,9 +377,9 @@ impl gpui::Render for ImagePreview {
         let viewport = window.viewport_size();
         let Some(image) = self.image.clone() else {
             return if let Some(error) = &self.error {
-                div().text_color(rgb(DANGER)).child(error.clone())
+                div().text_color(rgb(colors().danger)).child(error.clone())
             } else {
-                div().text_color(rgb(MUTED)).child("正在读取原图…")
+                div().text_color(rgb(colors().muted)).child("正在读取原图…")
             };
         };
         let size = image.size(0);
@@ -385,9 +389,9 @@ impl gpui::Render for ImagePreview {
                 .w_full()
                 .h((viewport.height - px(352.)).max(px(180.)))
                 .rounded_md()
-                .bg(rgb(CANVAS))
+                .bg(rgb(colors().canvas))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(colors().line))
                 .overflow_hidden();
             frame = if let ViewMode::Actual(scroll) = &self.mode {
                 use gpui_component::scroll::ScrollableElement as _;
@@ -430,7 +434,7 @@ impl gpui::Render for ImagePreview {
                         .justify_between()
                         .child(
                             div()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(colors().muted))
                                 .text_sm()
                                 .child(format!("{} × {} 像素", size.width.0, size.height.0)),
                         )
@@ -468,8 +472,8 @@ impl gpui::Render for ImagePreview {
                 .rounded_lg()
                 .shadow_lg()
                 .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(CANVAS))
+                .border_color(rgb(colors().line))
+                .bg(rgb(colors().canvas))
                 .child(
                     img(image)
                         .w(px(width * ratio))
@@ -477,7 +481,12 @@ impl gpui::Render for ImagePreview {
                         .object_fit(gpui::ObjectFit::Contain),
                 )
                 .when_some(self.error.clone(), |d, message| {
-                    d.child(div().text_sm().text_color(rgb(DANGER)).child(message))
+                    d.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(colors().danger))
+                            .child(message),
+                    )
                 }),
         )
     }

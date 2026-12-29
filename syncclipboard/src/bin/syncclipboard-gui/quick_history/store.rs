@@ -1,5 +1,6 @@
 pub(super) mod compression;
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -339,22 +340,52 @@ impl Store {
 
     fn summaries(&self) -> Result<Vec<Entry>> {
         let mut entries = Vec::new();
+        let mut seen_text = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        // 只对摘要相同的文本核对全文；按最近使用顺序保留第一份原文，不改写历史库。
         let mut statement = self.0.prepare_cached(
-            "SELECT clips.id, kind, summary,
-                    CASE WHEN kind = 3 THEN CAST(payload AS TEXT) END
+            "WITH repeated AS (
+                 SELECT summary FROM clips WHERE kind = 1 GROUP BY summary HAVING COUNT(*) > 1
+             )
+             SELECT clips.id, kind, summary,
+                    kind IN (3, 4) OR (kind = 1 AND summary IN repeated)
              FROM clips LEFT JOIN clip_recency ON clip_recency.clip_id = clips.id
              ORDER BY COALESCE(recency, clips.id) DESC, clips.id DESC",
         )?;
+        // 排序只携带元数据，避免 SQLite 将大段正文写入临时排序文件。
+        let mut payload = self
+            .0
+            .prepare_cached("SELECT CAST(payload AS TEXT) FROM clips WHERE id = ?1")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let kind = Kind::try_from(row.get::<_, i64>(1)?)?;
             let summary: String = row.get(2)?;
-            let files: Option<String> = row.get(3)?;
-            let image_file = files
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
-                .is_some_and(|paths| paths.len() == 1 && is_image_extension(&paths[0]));
+            let mut image_file = false;
+            if row.get::<_, bool>(3)? {
+                let mut bodies = payload.query([id])?;
+                let body = bodies
+                    .next()?
+                    .context("找不到剪贴板条目")?
+                    .get_ref(0)?
+                    .as_str()?;
+                if kind == Kind::Text {
+                    // 不同来源可能附带末尾换行，或分别使用 CRLF 和 LF。保留缩进及正文空格。
+                    let text = body.trim_end_matches(['\r', '\n']);
+                    let normalized = text.replace("\r\n", "\n");
+                    if !seen_text.insert(Sha256::digest(normalized.as_bytes())) {
+                        continue;
+                    }
+                } else {
+                    // 旧库的同一路径可能分别按文件列表和文件夹计算过标识。
+                    if !seen_paths.insert(Sha256::digest(body.as_bytes())) {
+                        continue;
+                    }
+                    image_file = kind == Kind::Files
+                        && serde_json::from_str::<Vec<String>>(body)
+                            .is_ok_and(|paths| paths.len() == 1 && is_image_extension(&paths[0]));
+                }
+            }
             entries.push(Entry {
                 id,
                 kind,
@@ -531,6 +562,30 @@ mod tests {
     }
 
     #[test]
+    fn lists_one_copy_across_line_endings_without_merging_similar_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.db");
+        let mut store = Store::open(&path)?;
+        let prefix = "前缀".repeat(90);
+        let latest = format!("{prefix}\r\n正文\r\n");
+        for text in [
+            format!("{prefix}\n正文"),
+            format!("{prefix}\n正文补充"),
+            latest.clone(),
+        ] {
+            store.record(ClipboardSnapshot::Text(text))?;
+        }
+        drop(store);
+        let store = Store::open(&path)?;
+        let all = store.entries("")?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(store.content(all[0].id)?, ClipboardWrite::Text(latest));
+        assert_eq!(store.entries("正文")?.len(), 2);
+        assert_eq!(store.entries("正文补充")?[0].id, all[1].id);
+        Ok(())
+    }
+
+    #[test]
     fn promotes_existing_rows_without_rewriting_or_duplicating_payloads() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("local.db");
@@ -676,15 +731,17 @@ mod tests {
         connection.execute("DELETE FROM clips", [])?;
         connection.execute(
             "INSERT INTO clips (digest, kind, summary, payload) VALUES (X'01', 3, '资料', ?1)",
-            [serde_json::to_vec(&vec![folder])?],
+            [serde_json::to_vec(&[&folder])?],
         )?;
         connection.pragma_update(None, "user_version", 0)?;
         drop(connection);
 
-        let store = Store::open(&path)?;
+        let mut store = Store::open(&path)?;
         let entries = store.entries("")?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, Kind::Folder);
+        store.record(ClipboardSnapshot::Files(vec![folder]))?;
+        assert_eq!(store.entries("")?.len(), 1);
         Ok(())
     }
 }

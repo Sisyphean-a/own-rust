@@ -22,8 +22,8 @@ use syncclipboard::client::file_sync::{
 };
 
 use super::super::GuiApp;
-use super::{BLUE, display, elem_id, pick, scope_summary, size};
-use crate::theme::{ACCENT, CANVAS, DANGER, LINE, MUTED, PANEL, TEXT, TINT, WARNING, card, muted};
+use super::{display, elem_id, pick, scope_summary, size};
+use crate::theme::{card, colors, muted};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -364,7 +364,11 @@ impl Editor {
                 .justify_center()
                 .gap_3()
                 .child(Spinner::new())
-                .child(div().text_color(rgb(TEXT)).child("正在保存并检查两端文件…"))
+                .child(
+                    div()
+                        .text_color(rgb(colors().text))
+                        .child("正在保存并检查两端文件…"),
+                )
                 .child(
                     Button::new("editor-back-saving")
                         .outline()
@@ -386,7 +390,7 @@ impl Editor {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .text_color(rgb(WARNING))
+                        .text_color(rgb(colors().warning))
                         .child(Icon::new(IconName::TriangleAlert).size_5())
                         .child("其他设备的同步范围已变化，请返回查看最新内容。"),
                 )
@@ -408,7 +412,11 @@ impl Editor {
                 .justify_center()
                 .gap_3()
                 .child(Spinner::new())
-                .child(div().text_color(rgb(TEXT)).child("正在检查本机文件…"))
+                .child(
+                    div()
+                        .text_color(rgb(colors().text))
+                        .child("正在检查本机文件…"),
+                )
                 .child(
                     Button::new("editor-cancel-checking")
                         .outline()
@@ -424,7 +432,7 @@ impl Editor {
         let title = match self.mode {
             Mode::Create => "添加同步",
             Mode::Join => "加入同步",
-            Mode::Edit => "管理文件",
+            Mode::Edit => self.task.name.as_str(),
         };
         let mut body = v_flex()
             .id("files-editor")
@@ -432,8 +440,7 @@ impl Editor {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .gap_3()
-            .pb_2();
+            .gap_3();
 
         let header = h_flex()
             .flex_shrink_0()
@@ -446,26 +453,21 @@ impl Editor {
                     .on_click(Self::close_on_click(cx)),
             )
             .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(15.))
-                    .child(title),
-            )
-            .when(self.mode == Mode::Edit, |d| {
-                d.child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .max_w(px(200.))
-                        .truncate()
-                        .child(self.task.name.clone()),
-                )
-                .child(
-                    muted(display(&self.task.root))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-            });
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_base()
+                            .truncate()
+                            .child(title.to_owned()),
+                    )
+                    .when(self.mode == Mode::Edit, |d| {
+                        d.child(muted(display(&self.task.root)).truncate())
+                    }),
+            );
         if self.mode != Mode::Edit {
             let name_field = if self.mode == Mode::Create {
                 if let Some(input) = &self.name_input {
@@ -482,7 +484,7 @@ impl Editor {
                     div()
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(colors().text))
                         .child(self.task.name.clone()),
                 );
                 if let Some(source) = &self.source {
@@ -498,7 +500,7 @@ impl Editor {
             } else {
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(colors().text))
                     .child(display(&self.task.root))
             };
             let browse = Button::new("editor-browse")
@@ -536,12 +538,12 @@ impl Editor {
                 );
             if self.mode == Mode::Join && !self.customize {
                 card_body = card_body
-                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                    .child(div().w_full().h(px(1.)).bg(rgb(colors().line)))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(colors().text))
                             .child("沿用其他设备的同步范围"),
                     );
                 card_body = card_body.child(scope_summary("editor-scope", &self.task.include));
@@ -567,40 +569,52 @@ impl Editor {
         } else if self.result.is_some() {
             body = body.child(Spinner::new().small());
         } else if let Some(info) = &self.info {
-            body = body.child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "本机已有 {} 个文件 · {}，缺少的文件将自动下载。",
-                info.count,
-                size(info.bytes)
-            )));
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(colors().muted))
+                    .child(format!(
+                        "本机已有 {} 个文件 · {}，缺少的文件将自动下载。",
+                        info.count,
+                        size(info.bytes)
+                    )),
+            );
         }
 
         let sensitive = self.info.as_ref().is_some_and(|i| !i.sensitive.is_empty());
         if sensitive && let Some(info) = &self.info {
+            let warning = if info.sensitive.len() == 1 {
+                format!("{} 可能含有敏感信息", info.sensitive[0])
+            } else {
+                format!(
+                    "{} 等 {} 项可能含有敏感信息",
+                    info.sensitive[0],
+                    info.sensitive.len()
+                )
+            };
             body = body.child(
-                v_flex()
+                h_flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
                     .w_full()
-                    .gap_2()
-                    .p_3()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
                     .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(WARNING))
-                    .bg(rgb(0x241f17))
+                    .bg(rgb(colors().warning_bg))
                     .child(
                         h_flex()
-                            .items_center()
+                            .flex_1()
+                            .min_w(px(220.))
                             .gap_2()
-                            .text_color(rgb(WARNING))
+                            .text_color(rgb(colors().warning))
                             .child(Icon::new(IconName::TriangleAlert).small())
-                            .child(format!(
-                                "可能包含敏感信息：{} 等 {} 项",
-                                info.sensitive[0],
-                                info.sensitive.len()
-                            )),
+                            .child(div().flex_1().min_w_0().text_sm().child(warning)),
                     )
                     .child(
                         Checkbox::new("editor-warning")
                             .small()
-                            .label("已检查内容，仍要同步这些项目")
+                            .label("已检查，仍要同步")
                             .checked(self.warning_accepted)
                             .on_click(cx.listener(|app, checked: &bool, _, cx| {
                                 if let Some(editor) = app.files.editor.as_mut() {
@@ -618,7 +632,7 @@ impl Editor {
             body = body.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(WARNING))
+                    .text_color(rgb(colors().warning))
                     .child("已有同名任务，请更名或返回列表加入。"),
             );
         }
@@ -626,7 +640,7 @@ impl Editor {
             body = body.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(colors().danger))
                     .child(self.error.clone()),
             );
         }
@@ -634,7 +648,7 @@ impl Editor {
             body = body.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(DANGER))
+                    .text_color(rgb(colors().danger))
                     .child(s.action_error.clone()),
             );
         }
@@ -660,13 +674,11 @@ impl Editor {
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(rgb(LINE))
+            .pt_1()
             .child(muted(consequence).flex_1().min_w_0())
             .child(
                 Button::new("editor-cancel")
-                    .outline()
+                    .ghost()
                     .label("取消")
                     .on_click(Self::close_on_click(cx)),
             )
@@ -704,7 +716,7 @@ impl Editor {
         v_flex()
             .flex_1()
             .min_h_0()
-            .gap_2()
+            .gap_3()
             .child(header)
             .child(body)
             .child(footer)
@@ -712,17 +724,22 @@ impl Editor {
     }
 
     fn selection(&self, cx: &mut Context<GuiApp>) -> AnyElement {
-        let mut bar = h_flex().flex_wrap().items_center().gap_2().child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT))
-                .child("同步范围"),
-        );
+        let mut bar = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(colors().line));
         if let Some(input) = &self.filter_input {
-            bar = bar.child(div().w(px(195.)).child(Input::new(input).small()));
-        } else {
-            bar = bar.child(muted("筛选顶层文件或目录"));
+            bar = bar.child(
+                div().flex_1().min_w(px(180.)).max_w(px(320.)).child(
+                    Input::new(input)
+                        .prefix(Icon::new(IconName::Search).small())
+                        .cleanable(true),
+                ),
+            );
         }
         bar = bar.child(
             Checkbox::new("tree-only-selected")
@@ -736,27 +753,14 @@ impl Editor {
                     cx.notify();
                 })),
         );
-        if !self.tree.filter.is_empty() {
-            bar = bar.child(
-                Button::new("tree-clear-filter")
-                    .ghost()
-                    .small()
-                    .label("清除筛选")
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some(editor) = app.files.editor.as_mut() {
-                            editor.tree.filter.clear();
-                            editor.sync_filter_input(window, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        bar = bar.child(div().flex_1());
         if self.tree.filter.is_empty() && !self.tree.only_selected {
             bar = bar.child(
                 Button::new("tree-select-all")
                     .ghost()
                     .small()
-                    .label("全选当前项")
+                    .label("全选")
+                    .tooltip("选择全部顶层文件和目录")
                     .on_click(cx.listener(|app, _, _, cx| {
                         if let Some(editor) = app.files.editor.as_mut()
                             && let Some(items) = editor.tree.children.get("").cloned()
@@ -773,7 +777,8 @@ impl Editor {
                 Button::new("tree-clear-selection")
                     .ghost()
                     .small()
-                    .label("清空选择")
+                    .label("清空")
+                    .tooltip("清空本机选择，不删除文件")
                     .on_click(cx.listener(|app, _, _, cx| {
                         if let Some(editor) = app.files.editor.as_mut() {
                             editor.tree.selected.clear();
@@ -804,62 +809,60 @@ impl Editor {
             );
         }
 
-        let mut lines = v_flex()
-            .w_full()
-            .gap_1()
-            .children(tree_rows(&self.tree, "", 0, cx));
+        let rows = tree_rows(&self.tree, "", 0, cx);
+        let empty = rows.is_empty();
+        let mut lines = v_flex().w_full().gap_0p5().p_1p5().children(rows);
         if self.tree.only_selected && self.tree.selected.is_empty() {
             lines = lines.child(muted("还没有选择内容。关闭「仅看已选」后勾选文件。").py_2());
-        } else if self.tree.children.get("").is_some_and(|v| {
-            v.iter()
-                .all(|n| !n.to_lowercase().contains(&self.tree.filter.to_lowercase()))
-        }) {
+        } else if empty {
             lines = lines.child(muted("没有匹配项").py_2());
         }
-        let panel = v_flex()
-            .w_full()
-            .flex_1()
-            .min_h(px(112.))
-            .p_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
-            .child(
-                div()
-                    .id("tree-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .child(lines),
-            );
-        let mut summary = h_flex().flex_wrap().items_center().gap_2().min_h(px(22.));
+        let mut summary = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(colors().line))
+            .bg(rgb(colors().alternate));
         if self.task.include.is_empty() {
             summary = summary.child(muted("勾选文件或目录。选中目录后，新增文件也会同步。"));
         } else if let Some(info) = &self.info {
-            summary = summary.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(ACCENT))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(format!("已选 {} 项", self.task.include.len())),
-            );
-            summary = summary.child(muted(format!(
-                "本机 {} 个文件 · {}",
-                info.count,
-                size(info.bytes)
-            )));
+            let count = self.task.include.len();
+            let details = if self.task.include.iter().any(|path| path.ends_with('/'))
+                || count != info.count
+            {
+                format!(
+                    "已选 {count} 项 · 本机 {} 个文件 · {}",
+                    info.count,
+                    size(info.bytes)
+                )
+            } else {
+                format!("已选 {count} 个文件 · {}", size(info.bytes))
+            };
+            summary = summary.child(muted(details));
         } else if self.result.is_some() {
             summary = summary.child(Spinner::new().small());
         }
         v_flex()
             .w_full()
             .flex_1()
-            .min_h(px(204.))
-            .gap_2()
+            .min_h(px(200.))
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(colors().line))
+            .bg(rgb(colors().panel))
             .child(bar.flex_shrink_0())
-            .child(panel)
+            .child(
+                div()
+                    .id("tree-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(84.))
+                    .overflow_scroll()
+                    .child(lines),
+            )
             .child(summary.flex_shrink_0())
             .into_any_element()
     }
@@ -890,10 +893,12 @@ fn tree_rows(tree: &Tree, parent: &str, depth: usize, cx: &mut Context<GuiApp>) 
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .rounded(px(5.))
-            .pl(px(8. + depth as f32 * 20.))
-            .pr_2()
-            .py_1();
+            .rounded_md()
+            .pl(px(6. + depth as f32 * 20.))
+            .pr_3()
+            .h(px(34.))
+            .when(selected, |r| r.bg(rgb(colors().tint)))
+            .when(!selected, |r| r.hover(|s| s.bg(rgb(colors().hover))));
         if dir {
             let toggle_path = path.clone();
             row = row.child(
@@ -927,7 +932,11 @@ fn tree_rows(tree: &Tree, parent: &str, depth: usize, cx: &mut Context<GuiApp>) 
         } else {
             ""
         };
-        let mark_color = if selected { 0x092c28 } else { ACCENT };
+        let mark_color = if selected {
+            colors().on_accent
+        } else {
+            colors().accent
+        };
         let check_path = path.clone();
         let next_on = !selected;
         row = row.child(
@@ -940,19 +949,23 @@ fn tree_rows(tree: &Tree, parent: &str, depth: usize, cx: &mut Context<GuiApp>) 
                 .size(px(16.))
                 .rounded(px(4.))
                 .border_1()
-                .border_color(rgb(if selected || partial { ACCENT } else { LINE }))
-                .bg(rgb(if selected {
-                    ACCENT
-                } else if partial {
-                    TINT
+                .border_color(rgb(if selected || partial {
+                    colors().accent
                 } else {
-                    CANVAS
+                    colors().input
+                }))
+                .bg(rgb(if selected {
+                    colors().accent
+                } else if partial {
+                    colors().tint
+                } else {
+                    colors().canvas
                 }))
                 .text_color(rgb(mark_color))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .hover(|s| s.border_color(rgb(ACCENT)))
+                .hover(|s| s.border_color(rgb(colors().accent)))
                 .child(mark)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if let Some(editor) = app.files.editor.as_mut() {
@@ -962,16 +975,33 @@ fn tree_rows(tree: &Tree, parent: &str, depth: usize, cx: &mut Context<GuiApp>) 
                     cx.notify();
                 })),
         );
-        let label = path[parent.len()..].to_owned();
+        let label = path[parent.len()..].trim_end_matches('/').to_owned();
         let label_path = path.clone();
+        let tooltip = path.clone();
+        let icon = if !dir {
+            IconName::File
+        } else if open {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        };
         row = row.child(
-            div()
+            h_flex()
                 .id(elem_id(format!("tree-label:{path}")))
+                .flex_1()
+                .min_w_0()
+                .gap_2()
                 .cursor_pointer()
                 .text_sm()
-                .when(dir, |d| d.text_color(rgb(BLUE)))
-                .when(!dir, |d| d.text_color(rgb(TEXT)))
-                .child(label)
+                .child(Icon::new(icon).small().text_color(rgb(if dir {
+                    colors().accent
+                } else {
+                    colors().muted
+                })))
+                .child(div().truncate().child(label))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                })
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if let Some(editor) = app.files.editor.as_mut() {
                         editor.tree.toggle(&label_path, next_on);
@@ -981,9 +1011,21 @@ fn tree_rows(tree: &Tree, parent: &str, depth: usize, cx: &mut Context<GuiApp>) 
                 })),
         );
         if sensitive(path) {
-            row = row.child(div().text_xs().text_color(rgb(WARNING)).child("可能敏感"));
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(colors().warning))
+                    .child("可能敏感"),
+            );
         } else if dir && selected {
-            row = row.child(div().text_xs().text_color(rgb(MUTED)).child("含新增文件"));
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(colors().muted))
+                    .child("含新增文件"),
+            );
         }
         rows.push(row.into_any_element());
         if open {

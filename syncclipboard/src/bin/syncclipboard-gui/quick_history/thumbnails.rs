@@ -205,9 +205,10 @@ fn dynamic_thumbnail(
     image: image::DynamicImage,
     [max_width, max_height]: [usize; 2],
 ) -> Result<Thumbnail> {
-    let image = image
-        .thumbnail(max_width as u32, max_height as u32)
-        .to_rgba8();
+    // image::thumbnail 会按比例放大，这里先收窄到原图尺寸以保持小图不放大。
+    let max_width = max_width.min(image.width() as usize) as u32;
+    let max_height = max_height.min(image.height() as usize) as u32;
+    let image = image.thumbnail(max_width, max_height).to_rgba8();
     let (width, height) = image.dimensions();
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for pixel in image.pixels() {
@@ -401,5 +402,15 @@ fn thumbnail_preserves_shape_order_and_blends_alpha_for_gdi() -> Result<()> {
     let image = thumbnail(std::io::Cursor::new(data), [2, 4])?;
     assert_eq!((image.width, image.height), (2, 1));
     assert_eq!(image.pixels, [127, 127, 255, 128, 255, 191, 191, 64]);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn small_jpeg_preview_is_not_enlarged() -> Result<()> {
+    let mut data = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut data).encode_image(&image::RgbImage::new(40, 20))?;
+    let preview = stored_thumbnail(BufReader::new(std::io::Cursor::new(data)), [400, 400])?;
+    assert_eq!((preview.width, preview.height), (40, 20));
     Ok(())
 }
