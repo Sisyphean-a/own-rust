@@ -9,6 +9,7 @@ mod tests;
 
 pub use record::HistoryRecord;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -176,6 +177,16 @@ impl HistoryDb {
         let mut statement = connection.prepare("SELECT * FROM HistoryRecords WHERE UserId = ?1")?;
         let rows = statement.query_map(params![user_id], row_to_record)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(super) fn active_profile_keys(&self) -> Result<HashSet<(i32, String)>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT Type, UPPER(Hash) FROM HistoryRecords WHERE UserId = ?1 AND IsDeleted = 0",
+        )?;
+        let rows =
+            statement.query_map([HARD_CODED_USER_ID], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 在 SQLite 内聚合统计，避免为计数把全部历史记录读入内存。

@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 
@@ -7,9 +9,50 @@ use crate::core::profile::Profile;
 
 use super::{EngineEvent, SyncEngine};
 
+#[derive(PartialEq)]
+enum PushMode {
+    Automatic,
+    Manual,
+    Force,
+}
+
+pub(super) struct UploadRetry {
+    sequence: u64,
+    profile_id: String,
+    delay: Duration,
+    next: Instant,
+}
+
 impl SyncEngine {
     pub async fn push_clipboard(&mut self, force: bool) -> Result<Option<String>> {
+        self.push_snapshot(if force {
+            PushMode::Force
+        } else {
+            PushMode::Manual
+        })
+        .await
+    }
+
+    pub(super) async fn tick_clipboard(&mut self) -> Result<()> {
+        if self.config.sync.sync_switch_on && self.config.sync.push_switch_on {
+            self.push_snapshot(PushMode::Automatic).await?;
+        }
+        Ok(())
+    }
+
+    async fn push_snapshot(&mut self, mode: PushMode) -> Result<Option<String>> {
         let sequence = self.clipboard.sequence();
+        if mode == PushMode::Automatic
+            && sequence != 0
+            && (sequence == self.state.last_clipboard_sequence
+                || self
+                    .state
+                    .upload_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.sequence == sequence && Instant::now() < retry.next))
+        {
+            return Ok(None);
+        }
         let Some(content) = self.read_clipboard_for_upload(sequence)? else {
             return Ok(None);
         };
@@ -27,7 +70,12 @@ impl SyncEngine {
             return Ok(None);
         }
         let profile_id = format!("{}-{}", dto.profile_type, dto.hash);
-        if !force && self.state.last_clipboard_profile.as_deref() == Some(profile_id.as_str()) {
+        if (mode != PushMode::Force
+            && self.state.last_clipboard_profile.as_ref() == Some(&profile_id))
+            || (mode == PushMode::Automatic
+                && self.state.last_remote_profile.as_ref() == Some(&profile_id))
+        {
+            self.state.last_clipboard_profile = Some(profile_id);
             self.state.last_clipboard_sequence = sequence;
             return Ok(None);
         }
@@ -58,16 +106,38 @@ impl SyncEngine {
             return Ok(None);
         }
 
-        self.upload_profile(&mut profile).await?;
+        // 没有系统序号的平台按内容退避，新内容和手动操作不等待。
+        let retry = self
+            .state
+            .upload_retry
+            .as_ref()
+            .filter(|retry| retry.sequence == sequence && retry.profile_id == profile_id);
+        if mode == PushMode::Automatic && retry.is_some_and(|retry| Instant::now() < retry.next) {
+            return Ok(None);
+        }
+        let delay = retry.map_or(Duration::from_secs(1), |retry| {
+            (retry.delay * 2).min(Duration::from_secs(30))
+        });
+        if let Err(error) = self.upload_profile(&mut profile).await {
+            self.state.upload_retry = Some(UploadRetry {
+                sequence,
+                profile_id,
+                delay,
+                next: Instant::now() + delay,
+            });
+            return Err(error);
+        }
+        self.state.upload_retry = None;
         self.state.last_clipboard_profile = Some(profile_id.clone());
         self.state.last_remote_profile = Some(profile_id.clone());
-        self.state.last_clipboard_sequence = self.clipboard.sequence();
+        // 上传期间可能又发生复制，只确认本次读取的序号。
+        self.state.last_clipboard_sequence = sequence;
         self.emit(EngineEvent::Uploaded {
-            profile_id,
+            profile_id: profile_id.clone(),
             profile_type: dto.profile_type,
             amount: super::transfer_amount(&profile),
         });
-        Ok(Some(format!("{}-{}", dto.profile_type, dto.hash)))
+        Ok(Some(profile_id))
     }
 
     async fn content_filter_reason(&self, profile: &mut Profile) -> Result<Option<String>> {
@@ -212,75 +282,6 @@ impl SyncEngine {
             .await
             .map_err(|error| anyhow!("设置远端 profile 失败: {error}"))?;
         self.history.clear_dirty(&mut local)?;
-        Ok(())
-    }
-
-    pub(super) async fn tick_clipboard(&mut self) -> Result<()> {
-        if !self.config.sync.sync_switch_on || !self.config.sync.push_switch_on {
-            return Ok(());
-        }
-        let sequence = self.clipboard.sequence();
-        if sequence != 0 && sequence == self.state.last_clipboard_sequence {
-            return Ok(());
-        }
-        // 先检查内容是否与最后一次上传/下载一致，避免本地写入回环。
-        let Some(content) = self.read_clipboard_for_upload(sequence)? else {
-            return Ok(());
-        };
-        if let Some(reason) = self.clipboard_filter_reason(&content) {
-            self.state.last_clipboard_sequence = sequence;
-            self.emit(EngineEvent::Skipped(reason));
-            return Ok(());
-        }
-        let profile = self.profile_from_snapshot(content.snapshot).await?;
-        let Some(mut profile) = profile else {
-            self.state.last_clipboard_sequence = sequence;
-            return Ok(());
-        };
-        let dto = profile.to_dto().await?;
-        let profile_id = format!("{}-{}", dto.profile_type, dto.hash);
-        if self.state.last_clipboard_profile.as_deref() == Some(profile_id.as_str())
-            || self.state.last_remote_profile.as_deref() == Some(profile_id.as_str())
-        {
-            self.state.last_clipboard_profile = Some(profile_id);
-            self.state.last_clipboard_sequence = sequence;
-            return Ok(());
-        }
-        self.push_snapshot_profile(profile).await
-    }
-
-    async fn push_snapshot_profile(&mut self, mut profile: Profile) -> Result<()> {
-        let dto = profile.to_dto().await?;
-        let profile_id = format!("{}-{}", dto.profile_type, dto.hash);
-        if !self.config.sync.allows(dto.profile_type) {
-            self.state.last_clipboard_profile = Some(profile_id);
-            self.state.last_clipboard_sequence = self.clipboard.sequence();
-            return Ok(());
-        }
-        if let Some(reason) = self.content_filter_reason(&mut profile).await? {
-            self.emit(EngineEvent::Skipped(reason));
-            self.state.last_clipboard_profile = Some(profile_id);
-            self.state.last_clipboard_sequence = self.clipboard.sequence();
-            return Ok(());
-        }
-        let size = profile.ensure_size().await?;
-        if size > self.config.sync.max_file_bytes as i64 {
-            self.emit(EngineEvent::Skipped(format!(
-                "内容大小超过限制: {size} bytes"
-            )));
-            self.state.last_clipboard_profile = Some(profile_id);
-            self.state.last_clipboard_sequence = self.clipboard.sequence();
-            return Ok(());
-        }
-        self.upload_profile(&mut profile).await?;
-        self.state.last_clipboard_profile = Some(profile_id.clone());
-        self.state.last_remote_profile = Some(profile_id.clone());
-        self.state.last_clipboard_sequence = self.clipboard.sequence();
-        self.emit(EngineEvent::Uploaded {
-            profile_id,
-            profile_type: dto.profile_type,
-            amount: super::transfer_amount(&profile),
-        });
         Ok(())
     }
 }

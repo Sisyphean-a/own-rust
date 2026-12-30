@@ -6,7 +6,7 @@ use appsettings::{read_json_if_exists, read_kestrel_endpoint};
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
@@ -41,7 +41,6 @@ impl ServerConfig {
     pub fn load(overrides: ConfigOverrides) -> Result<Self> {
         let content_root = overrides
             .content_root
-            .clone()
             .or_else(|| std::env::var_os("SYNCCLIPBOARD_CONTENT_ROOT").map(PathBuf::from))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let content_root = std::path::absolute(&content_root).unwrap_or(content_root);
@@ -50,42 +49,41 @@ impl ServerConfig {
 
         let app_settings_path = content_root.join("appsettings.json");
         let settings = read_json_if_exists(&app_settings_path)?;
+        ensure!(
+            settings.as_ref().is_none_or(Value::is_object),
+            "appsettings.json 顶层必须是对象"
+        );
 
-        let app = settings
-            .as_ref()
-            .and_then(|value| value.get("AppSettings"))
-            .cloned()
-            .unwrap_or(Value::Null);
-
-        let string_setting = |key: &str| -> Option<String> {
-            app.get(key)
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .filter(|value| !value.is_empty())
+        let app = settings.as_ref().and_then(|value| value.get("AppSettings"));
+        ensure!(
+            app.is_none_or(Value::is_object),
+            "appsettings.json 的 AppSettings 必须是对象"
+        );
+        let setting = |key: &str| app.and_then(|value| value.get(key));
+        let credential = |arg: Option<String>, env: &str, key: &str| -> Result<String> {
+            let value = if let Some(value) = arg {
+                value
+            } else if let Some(value) = std::env::var_os(env) {
+                value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("{env} 必须是有效文本"))?
+            } else if let Some(value) = setting(key) {
+                value
+                    .as_str()
+                    .with_context(|| format!("AppSettings.{key} 必须是字符串"))?
+                    .to_owned()
+            } else {
+                "admin".to_owned()
+            };
+            ensure!(
+                !value.trim().is_empty(),
+                "{key} 不能为空，请检查命令行、{env} 或 AppSettings.{key}"
+            );
+            Ok(value)
         };
-        let bool_setting = |key: &str| app.get(key).and_then(Value::as_bool);
-        let number_setting = |key: &str| app.get(key).and_then(Value::as_u64);
-
-        let username = overrides
-            .username
-            .clone()
-            .or_else(|| {
-                std::env::var("SYNCCLIPBOARD_USERNAME")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-            })
-            .or_else(|| string_setting("UserName"))
-            .unwrap_or_else(|| "admin".to_string());
-        let password = overrides
-            .password
-            .clone()
-            .or_else(|| {
-                std::env::var("SYNCCLIPBOARD_PASSWORD")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-            })
-            .or_else(|| string_setting("Password"))
-            .unwrap_or_else(|| "admin".to_string());
+        let username = credential(overrides.username, "SYNCCLIPBOARD_USERNAME", "UserName")?;
+        ensure!(!username.contains(':'), "Basic 认证用户名不能包含冒号");
+        let password = credential(overrides.password, "SYNCCLIPBOARD_PASSWORD", "Password")?;
 
         let kestrel = read_kestrel_endpoint(&settings)?;
         let port = overrides.port.or(kestrel.port).unwrap_or(5033);
@@ -113,14 +111,27 @@ impl ServerConfig {
                 .or(kestrel.certificate_key_pem_path),
         );
 
-        let max_saved_history_count = number_setting("MaxSavedHistoryCount")
-            .map(|value| value as u32)
-            .unwrap_or(1000);
-        let history_retention_minutes = number_setting("HistoryRetentionMinutes")
-            .map(|value| value as u32)
-            .unwrap_or(0);
-        let protect_tagged_records = bool_setting("ProtectTaggedRecords").unwrap_or(true);
-        let protect_titled_records = bool_setting("ProtectTitledRecords").unwrap_or(true);
+        let number_setting = |key: &str, default: u32| -> Result<u32> {
+            let Some(value) = setting(key) else {
+                return Ok(default);
+            };
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .with_context(|| format!("AppSettings.{key} 必须是 0 到 {} 的整数", u32::MAX))
+        };
+        let bool_setting = |key: &str| -> Result<bool> {
+            let Some(value) = setting(key) else {
+                return Ok(true);
+            };
+            value
+                .as_bool()
+                .with_context(|| format!("AppSettings.{key} 必须是 true 或 false"))
+        };
+        let max_saved_history_count = number_setting("MaxSavedHistoryCount", 1000)?;
+        let history_retention_minutes = number_setting("HistoryRetentionMinutes", 0)?;
+        let protect_tagged_records = bool_setting("ProtectTaggedRecords")?;
+        let protect_titled_records = bool_setting("ProtectTitledRecords")?;
 
         Ok(Self {
             content_root,
@@ -252,6 +263,46 @@ mod tests {
             config.certificate_key_pem_path.as_deref(),
             Some(key.as_path())
         );
+    }
+
+    #[test]
+    fn invalid_explicit_credentials_do_not_fall_back_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        for (username, password) in [("a:b", "secret"), ("user", " "), ("", "secret")] {
+            let result = ServerConfig::load(ConfigOverrides {
+                content_root: Some(temp.path().to_owned()),
+                username: Some(username.into()),
+                password: Some(password.into()),
+                ..Default::default()
+            });
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_retention_settings_fail_before_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        for (key, value) in [
+            ("MaxSavedHistoryCount", serde_json::json!(4294967297_u64)),
+            ("HistoryRetentionMinutes", serde_json::json!(-1)),
+            ("ProtectTaggedRecords", serde_json::json!("false")),
+        ] {
+            std::fs::write(
+                temp.path().join("appsettings.json"),
+                serde_json::json!({"AppSettings": { (key): value }}).to_string(),
+            )
+            .unwrap();
+            let result = ServerConfig::load(ConfigOverrides {
+                content_root: Some(temp.path().to_owned()),
+                ..Default::default()
+            });
+            assert!(
+                result
+                    .err()
+                    .is_some_and(|err| err.to_string().contains(key)),
+                "{key}"
+            );
+        }
     }
 
     #[test]

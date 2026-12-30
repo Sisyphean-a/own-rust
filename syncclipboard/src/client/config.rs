@@ -1,5 +1,6 @@
 //! 客户端配置与运行目录。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -214,12 +215,13 @@ impl ClientConfig {
 
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
         let text = serde_json::to_string_pretty(self)?;
-        let temporary = paths
-            .config_file
-            .with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&temporary, text.as_bytes())
-            .with_context(|| format!("无法写入配置 {}", temporary.display()))?;
-        std::fs::rename(&temporary, &paths.config_file)
+        let mut temporary = tempfile::NamedTempFile::new_in(&paths.root)
+            .with_context(|| format!("无法创建临时配置 {}", paths.root.display()))?;
+        temporary
+            .write_all(text.as_bytes())
+            .with_context(|| format!("无法写入配置 {}", paths.config_file.display()))?;
+        temporary
+            .persist(&paths.config_file)
             .with_context(|| format!("无法替换配置 {}", paths.config_file.display()))?;
         Ok(())
     }
@@ -241,6 +243,9 @@ impl ClientConfig {
         }
         if self.sync.interval_seconds == 0 {
             bail!("同步间隔必须大于 0 秒");
+        }
+        if self.sync.max_file_bytes == 0 || self.sync.max_file_bytes > i64::MAX as u64 {
+            bail!("文件大小限制必须大于 0 且不能超过 {} 字节", i64::MAX);
         }
         Ok(())
     }

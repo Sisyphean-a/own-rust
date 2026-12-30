@@ -16,7 +16,7 @@
 
 - 传输：HTTP/1.1 或 HTTP/2；可启用 HTTPS（PEM 证书 + 私钥）。
 - 认证：所有路由（包括 WebDAV、`/api/*` 和 SignalR）都使用 HTTP Basic。
-  - 用户名、密码按 UTF-8 解码。
+  - 凭据按 UTF-8 解码，只在第一个冒号处分隔用户名和密码。用户名不能含冒号，密码可以；两者均不能全为空白。
   - 失败返回 `401`，并带 `WWW-Authenticate: Basic realm="SyncClipboard"`。
   - 服务端凭证优先级：命令行 > 环境变量 `SYNCCLIPBOARD_USERNAME` / `SYNCCLIPBOARD_PASSWORD` > `appsettings.json` 的 `AppSettings:UserName` / `Password` > `admin/admin`。
 - JSON：

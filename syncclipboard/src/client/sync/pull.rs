@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::client::api::ClientApiError;
@@ -97,11 +95,10 @@ impl SyncEngine {
             false,
         )?;
 
-        self.write_profile_to_clipboard(&mut profile).await?;
+        let sequence = self.write_profile_to_clipboard(&mut profile).await?;
         self.state.last_clipboard_profile = Some(profile_id.clone());
         self.state.last_remote_profile = Some(profile_id.clone());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        self.state.last_clipboard_sequence = self.clipboard.sequence();
+        self.state.last_clipboard_sequence = sequence;
         self.emit(EngineEvent::Downloaded {
             profile_id,
             profile_type: dto.profile_type,

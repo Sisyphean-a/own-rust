@@ -26,13 +26,17 @@ impl Drop for TestServer {
 }
 
 async fn start_server() -> TestServer {
+    start_with_password("pass").await
+}
+
+async fn start_with_password(password: &str) -> TestServer {
     let temp = tempfile::tempdir().unwrap();
     let config = ServerConfig::load(ConfigOverrides {
         content_root: Some(temp.path().to_path_buf()),
         port: Some(0),
         bind_address: Some("127.0.0.1".into()),
         username: Some("user".into()),
-        password: Some("pass".into()),
+        password: Some(password.into()),
         ..Default::default()
     })
     .unwrap();
@@ -80,6 +84,69 @@ fn history_form(hash: &str, profile_type: &str, text: &str, size: i64, has_data:
         .text("text", text.to_string())
         .text("size", size.to_string())
         .text("hasData", if has_data { "True" } else { "False" })
+}
+
+#[tokio::test]
+async fn basic_auth_checks_the_complete_password_and_scheme() {
+    let server = start_with_password("part:two").await;
+    let url = format!("{}/", server.base);
+    let client = client();
+    let response = client
+        .get(&url)
+        .basic_auth("user", Some("part:two"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let server = start_server().await;
+    let url = format!("{}/", server.base);
+    let response = client
+        .get(&url)
+        .basic_auth("user", Some("pass:extra"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    for (scheme, expected) in [
+        ("bAsIc ", StatusCode::OK),
+        ("BasicX", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = client
+            .get(&url)
+            .header("Authorization", format!("{scheme}dXNlcjpwYXNz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_start_does_not_initialize_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for https in [false, true] {
+        let config = ServerConfig::load(ConfigOverrides {
+            content_root: Some(temp.path().to_owned()),
+            bind_address: Some("127.0.0.1".into()),
+            port: Some(listener.local_addr().unwrap().port()),
+            enable_https: Some(https),
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let data_root = config.data_root();
+        let error = syncclipboard::server::run(config).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(if https { "证书" } else { "监听" })
+        );
+        assert!(!data_root.exists());
+    }
 }
 
 #[tokio::test]

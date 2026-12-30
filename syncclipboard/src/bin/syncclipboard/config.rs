@@ -34,18 +34,14 @@ pub(super) enum ConfigKey {
     S3PathStyle,
 }
 
-pub(super) fn handle_config(
-    paths: &AppPaths,
-    config: &mut ClientConfig,
-    action: ConfigAction,
-) -> Result<()> {
-    match action {
+pub(super) fn handle_config(paths: &AppPaths, action: ConfigAction) -> Result<()> {
+    let (key, value) = match action {
         ConfigAction::Path => {
             println!("{}", paths.config_file.display());
             return Ok(());
         }
         ConfigAction::Show => {
-            let mut redacted = config.clone();
+            let mut redacted = ClientConfig::load(paths)?;
             if !redacted.server.password.is_empty() {
                 redacted.server.password = "***".into();
             }
@@ -53,16 +49,20 @@ pub(super) fn handle_config(
             println!("# 配置文件: {}", paths.config_file.display());
             return Ok(());
         }
-        ConfigAction::Set { key, value } => apply_config(config, key, &value)?,
-    }
+        ConfigAction::Set { key, value } => (key, value),
+    };
+    let mut config = ClientConfig::load(paths)?;
+    let update_autostart = matches!(key, ConfigKey::StartAtLogin);
+    apply_config(&mut config, key, &value)?;
     config.validate()?;
     config.save(paths)?;
-    if let Err(error) = set_autostart(
-        config.sync.start_at_login,
-        &paths.root,
-        AutostartTarget::Cli,
-    ) {
-        eprintln!("更新开机启动失败: {error:#}");
+    if update_autostart {
+        set_autostart(
+            config.sync.start_at_login,
+            &paths.root,
+            AutostartTarget::Cli,
+        )
+        .context("配置已保存，但更新开机启动失败")?;
     }
     println!("配置已保存: {}", paths.config_file.display());
     Ok(())
@@ -101,7 +101,9 @@ fn apply_config(config: &mut ClientConfig, key: ConfigKey, value: &str) -> Resul
         ConfigKey::StartAtLogin => config.sync.start_at_login = parse_bool(value)?,
         ConfigKey::MaxFileMb => {
             let megabytes = value.parse::<u64>().context("文件大小限制必须是整数 MB")?;
-            config.sync.max_file_bytes = megabytes.saturating_mul(1024 * 1024);
+            config.sync.max_file_bytes = megabytes
+                .checked_mul(1024 * 1024)
+                .context("文件大小限制超出范围")?;
         }
         ConfigKey::S3Bucket => config.server.s3_bucket = value.to_string(),
         ConfigKey::S3Region => config.server.s3_region = value.to_string(),

@@ -26,17 +26,18 @@
 - 对外协议以官方 SyncClipboard 实现为准：HTTP 路径、JSON 字段名与大小写、Basic 认证、WebDAV 方法、`X-SyncClipboard-Transfer-Data-Hash` 头、SignalR `/SyncClipboardHub` 的 JSON 消息必须一致。
 - 所有 SHA-256 对外规范化时使用 64 位大写十六进制；比较大小写不敏感。
 - 历史更新使用 `version` 与 `lastModified` 共同判定：两者时间差在 5 分钟内时以版本号为准，否则以较新的修改时间为准。
-- 删除历史条目是软删除；软删除超过 30 天的记录才物理清理。自动清理保护星标、置顶以及按配置保护带标签或标题的记录。
+- 删除历史条目是软删除；服务端接受从活跃到删除的切换时，删除标记的时间不早于本次切换，避免离线修改的旧时间戳让标记提前过期。超过 30 天才物理清理已删除的记录行。自动清理保护星标、置顶以及按配置保护带标签或标题的记录。
 - 服务端传输数据必须按 profile 重新校验哈希后才能进入历史；校验失败返回 422 `history_data_invalid`，不得保留无效文件。
 - 当前 profile 缓存只在设置 profile 或传输文件目录变更时失效；读取 `SyncClipboard.json` 缓存与官方行为一致。
 - `SyncClipboard.json` 磁盘格式使用官方默认序列化的 PascalCase，HTTP JSON 使用 camelCase；服务端必须能读回官方文件并写出官方可读文件。
 - 客户端把收到且未删除的 profile 视为当前剪贴板内容；本地元数据修改先落本地并标记待推送，由运行中的引擎或显式同步推送。
+- [剪贴板上传](../../../syncclipboard/src/client/sync/push.rs)只确认实际采样的那次复制，网络请求期间的新复制仍需同步。相同内容上传失败时自动重试退避，不延迟新内容或手动重试。
 - 客户端连接远端，不提供服务端；CLI、GUI 共用同一同步引擎。
 
 ## 不变条件
 
 - 服务端不能因为重启、缓存或清理改变 `SyncClipboard.json` 的协议结构。
 - 文本、文件、图片和多文件组在不同客户端之间必须能通过传输数据还原为相同内容与相同 profile hash。
-- 认证失败统一返回 401 并携带 `WWW-Authenticate: Basic realm="SyncClipboard"`。
+- Basic 凭据只在第一个冒号处分隔，密码中的冒号属于密码本身，必须匹配完整凭据。认证失败统一返回 401 并携带 `WWW-Authenticate: Basic realm="SyncClipboard"`。
 - 服务端 SQLite 表结构与官方 EF Core 迁移兼容，双向切换服务端不得要求导出/导入历史。
 - 同一份线上协议只能有一处实现来源：客户端与服务端都复用 `core` 的模型、哈希和 profile 代码。

@@ -29,6 +29,7 @@ impl SyncEngine {
                 }
             }
             RemoteEvent::Connected => {
+                self.state.upload_retry = None;
                 self.emit(EngineEvent::Connected);
                 if self.config.sync.history_sync_on
                     && let Err(error) = self.sync_history().await
@@ -53,7 +54,6 @@ impl SyncEngine {
     }
 
     /// 前台运行：定时轮询 + SignalR 事件 + 剪贴板监听。
-    /// 前台运行：定时轮询 + SignalR 事件 + 剪贴板监听。
     pub async fn run(&mut self) -> Result<()> {
         let (sender, receiver) = mpsc::channel(4);
         let result = self.run_with_commands(receiver).await;
@@ -71,6 +71,10 @@ impl SyncEngine {
         let mut network_tick = tokio::time::interval(interval);
         let mut clipboard_tick = tokio::time::interval(Duration::from_millis(500));
         let mut history_tick = tokio::time::interval(Duration::from_secs(60));
+        // 阻塞恢复后只采样当前状态，不补发积压的轮询。
+        for tick in [&mut network_tick, &mut clipboard_tick, &mut history_tick] {
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        }
         let mut full_sync_counter = 0u32;
 
         loop {

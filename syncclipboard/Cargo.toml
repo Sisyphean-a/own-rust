@@ -27,7 +27,7 @@ required-features = ["gui"]
 
 [features]
 default = ["server"]
-server = ["dep:axum", "dep:axum-server", "dep:mime_guess", "dep:serde_urlencoded"]
+server = ["dep:axum", "dep:axum-server", "dep:mime_guess", "dep:serde_urlencoded", "dep:subtle"]
 gui = ["dep:ring", "dep:rfd", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:embed-resource", "dep:png", "dep:raw-window-handle", "dep:tray-icon", "dep:webp", "rusqlite/blob"]
 
 [dependencies]
@@ -60,6 +60,7 @@ serde_json = "1"
 serde_urlencoded = { version = "0.7", optional = true }
 sha2 = "0.10"
 similar = "2"
+subtle = { version = "2.6", optional = true }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

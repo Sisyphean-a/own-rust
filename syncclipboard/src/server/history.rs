@@ -79,6 +79,98 @@ pub fn parse_profile_id(profile_id: &str) -> Option<(ProfileType, String)> {
 mod tests {
     use super::*;
 
+    use crate::core::model::Timestamp;
+    use crate::server::config::{ConfigOverrides, ServerConfig};
+    use crate::server::db::{HARD_CODED_USER_ID, HistoryRecord};
+
+    async fn test_state(temp: &tempfile::TempDir) -> Arc<ServerState> {
+        let config = ServerConfig::load(ConfigOverrides {
+            content_root: Some(temp.path().to_owned()),
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        ServerState::new(config).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_preserves_pending_write_and_removes_unreferenced_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_state(&temp).await;
+        let service = HistoryService::new(state.clone());
+        let record = HistoryRecordDto {
+            profile_type: ProfileType::File,
+            hash: "A".repeat(64),
+            ..Default::default()
+        };
+        let pending = state
+            .history_working_dir(record.profile_type, &record.hash)
+            .unwrap();
+        let orphan = state
+            .history_working_dir(ProfileType::File, &"B".repeat(64))
+            .unwrap();
+
+        // 模拟文件已落盘、数据库尚未提交的写入，在此窗口让清理先运行。
+        let guard = state.history_lock.lock().await;
+        std::fs::create_dir(&pending).unwrap();
+        std::fs::create_dir(&orphan).unwrap();
+        let (removed, ()) = tokio::join!(
+            biased;
+            service.cleanup_orphaned_folders(),
+            async {
+                state.db.insert(&HistoryRecord::new_from_dto(&record, HARD_CODED_USER_ID)).unwrap();
+                drop(guard);
+            }
+        );
+        assert!(pending.is_dir());
+        assert!(!orphan.exists());
+        assert_eq!(removed.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_old_history_keeps_a_fresh_tombstone() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = test_state(&temp).await;
+        let service = HistoryService::new(state.clone());
+        let old = Timestamp::from_utc(chrono::Utc::now() - chrono::Duration::days(60));
+        let record = HistoryRecordDto {
+            profile_type: ProfileType::Text,
+            hash: crate::core::hash::sha256_hex_upper(b"old"),
+            text: "old".into(),
+            last_modified: old,
+            ..Default::default()
+        };
+        service
+            .add_record_dto(record.clone(), None, None)
+            .await
+            .unwrap();
+        let outcome = service
+            .update_record(
+                record.profile_type,
+                &record.hash,
+                HistoryRecordUpdateDto {
+                    is_delete: Some(true),
+                    last_modified: Some(old),
+                    version: Some(record.version + 1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outcome.updated);
+        assert_eq!(service.cleanup_deleted().await.unwrap(), 0);
+        assert!(
+            state
+                .db
+                .get(record.profile_type, &record.hash)
+                .unwrap()
+                .unwrap()
+                .is_deleted
+        );
+    }
+
     #[test]
     fn profile_id_parsing_is_exact() {
         let (kind, hash) = parse_profile_id("Text-ABC-DEF").unwrap();

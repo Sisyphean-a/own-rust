@@ -306,7 +306,8 @@ fn resolve_modification_time(
     } else {
         incoming
     };
-    if !existing.is_deleted || incoming_deleted != Some(false) {
+    // 删除标记的保留期从服务端接受状态切换时起算，不能沿用离线客户端的旧时间。
+    if incoming_deleted.is_none_or(|deleted| deleted == existing.is_deleted) {
         return latest;
     }
     let now = Timestamp::utc_now();

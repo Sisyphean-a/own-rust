@@ -8,6 +8,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use subtle::ConstantTimeEq;
 
 use crate::server::state::ServerState;
 
@@ -35,41 +36,22 @@ fn authenticate(state: &ServerState, header: Option<&HeaderValue>) -> bool {
     let Ok(text) = header.to_str() else {
         return false;
     };
-    if !text.to_ascii_lowercase().starts_with("basic") {
+    let Some((scheme, token)) = text.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
         return false;
     }
-    let token = text.get("Basic ".len()..).unwrap_or_default().trim();
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token) else {
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token.trim()) else {
         return false;
     };
     let Ok(credentials) = String::from_utf8(decoded) else {
         return false;
     };
-    let mut parts = credentials.split(':');
-    let Some(username) = parts.next() else {
+    let Some((username, password)) = credentials.split_once(':') else {
         return false;
     };
-    let Some(password) = parts.next() else {
-        return false;
-    };
-    username == state.config.username && password == state.config.password
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decodes_standard_basic_header() {
-        let token = base64::engine::general_purpose::STANDARD.encode("user:pass");
-        assert_eq!(
-            String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(token)
-                    .unwrap()
-            )
-            .unwrap(),
-            "user:pass"
-        );
-    }
+    let username_ok = username.as_bytes().ct_eq(state.config.username.as_bytes());
+    let password_ok = password.as_bytes().ct_eq(state.config.password.as_bytes());
+    bool::from(username_ok & password_ok)
 }

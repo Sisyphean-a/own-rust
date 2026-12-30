@@ -61,14 +61,22 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging();
-    let paths = AppPaths::resolve(cli.data_dir.clone())?;
-    let mut config = ClientConfig::load(&paths)?;
-    config.validate()?;
-    let no_proxy = cli.no_proxy || !config.sync.use_system_proxy;
+    let paths = AppPaths::resolve(cli.data_dir)?;
+    let runtime_config = || -> Result<_> {
+        let config = ClientConfig::load(&paths)?;
+        config.validate()?;
+        let no_proxy = cli.no_proxy || !config.sync.use_system_proxy;
+        Ok((config, no_proxy))
+    };
 
     match cli.command {
-        Command::Run => run_daemon(paths, config, no_proxy).await,
+        Command::Config { action } => handle_config(&paths, action),
+        Command::Run => {
+            let (config, no_proxy) = runtime_config()?;
+            run_daemon(paths, config, no_proxy).await
+        }
         Command::Push => {
+            let (config, no_proxy) = runtime_config()?;
             let mut engine = connect_engine(paths, config, no_proxy).await?;
             match engine.push_clipboard(false).await? {
                 Some(profile_id) => {
@@ -82,6 +90,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Pull => {
+            let (config, no_proxy) = runtime_config()?;
             let mut engine = connect_engine(paths, config, no_proxy).await?;
             let changed = engine.pull_remote(true).await?;
             println!(
@@ -95,6 +104,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Sync => {
+            let (config, no_proxy) = runtime_config()?;
             let mut engine = connect_engine(paths, config, no_proxy).await?;
             let pushed = engine.push_clipboard(true).await?;
             let pulled = engine.pull_remote(false).await?;
@@ -114,9 +124,14 @@ async fn main() -> Result<()> {
             println!("{current}；{history}");
             Ok(())
         }
-        Command::Status => status(paths, config, no_proxy).await,
-        Command::Config { action } => handle_config(&paths, &mut config, action),
-        Command::History { action } => handle_history(&paths, config, no_proxy, action).await,
+        Command::Status => {
+            let (config, no_proxy) = runtime_config()?;
+            status(paths, config, no_proxy).await
+        }
+        Command::History { action } => {
+            let (config, no_proxy) = runtime_config()?;
+            handle_history(&paths, config, no_proxy, action).await
+        }
     }
 }
 

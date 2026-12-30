@@ -24,6 +24,7 @@
 
 - [`core::profile`](../../../syncclipboard/src/core/profile.rs) 保留统一入口；本地内容校验、持久化路径和传输文件生命周期分别由内部模块负责，多文件组清单与 ZIP 处理归 `group`。
 - [`client::sync`](../../../syncclipboard/src/client/sync.rs) 编排剪贴板上传、拉取、远端事件与历史同步；底层请求和存储适配留在 `client::api`、`client::remote`，数据落库和合并留在 `client::history`。
+- [服务端启动](../../../syncclipboard/src/server/mod.rs)先校验证书并绑定端口，再初始化存储，因为初始化会清除上次遗留的临时文件。账号或保留策略显式配置无效时不能按缺省值启动。[孤立目录清理](../../../syncclipboard/src/server/history/retention.rs)只用快照跳过已知目录，删除前与上传、恢复共用历史写锁并再次查库，避免删掉已落盘但尚未提交的数据。
 - [`server::api`](../../../syncclipboard/src/server/api.rs) 拥有路由与请求解析；[`server::history`](../../../syncclipboard/src/server/history.rs) 拥有当前内容、历史写入、传输校验、查询和保留策略；SQLite 映射留在 `server::db`。
 - [`syncclipboard-gui.rs`](../../../syncclipboard/src/bin/syncclipboard-gui.rs) 只负责启动组装。`syncclipboard-gui/app` 组合设置、历史页面和桌面会话；页面各自持有编辑状态，桌面会话收发后台动作和状态，不另立同步流程。托盘菜单按同步运行状态只暴露启动或停止，运行时另提供彻底重启；[`DesktopController`](../../../syncclipboard/src/client/desktop.rs) 在彻底重启前先校验磁盘配置并准备新运行时，避免无效配置中断正在运行的会话。设置写入后发送 `ApplySaved`，由后台按最新运行状态重连或自动启动，不能覆盖用户主动停止的决定；明确保存空地址会停止旧连接。
 - Windows GUI 构建通过 [`build.rs`](../../../syncclipboard/build.rs) 复用运行时的[图标绘制](../../../syncclipboard/src/client/desktop/icon.rs)，生成多尺寸 ICO 并只嵌入 GUI 的 EXE，避免资源管理器、主窗口和托盘的图标分开维护。

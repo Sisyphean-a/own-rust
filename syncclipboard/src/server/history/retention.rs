@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Duration as ChronoDuration;
 
 use crate::core::model::{ProfileType, Timestamp};
@@ -107,32 +106,47 @@ impl HistoryService {
 
     pub async fn cleanup_orphaned_folders(&self) -> Result<usize> {
         let root = self.state.config.history_dir();
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            return Ok(0);
-        };
-        let records = self.state.db.all_for_user(HARD_CODED_USER_ID)?;
-        let known: HashSet<(ProfileType, String)> = records
-            .iter()
-            .filter(|record| !record.is_deleted)
-            .map(|record| (record.profile_type, record.hash.clone()))
-            .collect();
+        let known = self.state.db.active_profile_keys()?;
+        let mut entries = tokio::fs::read_dir(&root)
+            .await
+            .with_context(|| format!("无法读取历史目录 {}", root.display()))?;
         let mut removed = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
             let Some((type_text, hash)) = name.split_once('_') else {
                 continue;
             };
             let Some(profile_type) = ProfileType::parse(type_text) else {
                 continue;
             };
-            if !known.contains(&(profile_type, hash.to_string()))
-                && tokio::fs::remove_dir_all(&path).await.is_ok()
+            if known.contains(&(profile_type as i32, hash.to_ascii_uppercase())) {
+                continue;
+            }
+            // 快照只用于跳过已知目录，删除前必须等落盘中的上传或恢复完成并重新查库。
+            let _guard = self.state.history_lock.lock().await;
+            if self
+                .state
+                .db
+                .get(profile_type, hash)?
+                .is_some_and(|record| !record.is_deleted)
             {
-                removed += 1;
+                continue;
+            }
+            let path = entry.path();
+            match entry.file_type().await {
+                Ok(kind) if kind.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            match tokio::fs::remove_dir_all(&path).await {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("无法清理历史目录 {}", path.display()));
+                }
             }
         }
         Ok(removed)

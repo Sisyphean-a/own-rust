@@ -211,6 +211,43 @@ async fn local_history_replay_never_uploads_even_on_manual_push() {
 }
 
 #[tokio::test]
+async fn copying_during_upload_keeps_the_new_content_pending() {
+    let server = common::start_server().await;
+    let mut sender = peer(&server, ClipboardSnapshot::Text("first".into())).await;
+    let (first, ()) = tokio::join!(
+        biased;
+        sender.engine.push_clipboard(true),
+        async { sender.clipboard.set(ClipboardSnapshot::Text("second".into())) },
+    );
+    assert_eq!(
+        first.unwrap().unwrap(),
+        format!("Text-{}", hash::sha256_hex_upper(b"first"))
+    );
+
+    let mut events = sender.engine.subscribe();
+    let (commands, receiver) = tokio::sync::mpsc::channel(1);
+    let wait_for_upload = async move {
+        while let Ok(event) = events.recv().await {
+            if let EngineEvent::Uploaded { profile_id, .. } = event {
+                assert_eq!(
+                    profile_id,
+                    format!("Text-{}", hash::sha256_hex_upper(b"second"))
+                );
+                drop(commands);
+                return;
+            }
+        }
+        panic!("上传前同步引擎已关闭");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(sender.engine.run_with_commands(receiver), wait_for_upload);
+        result.unwrap();
+    })
+    .await
+    .expect("新剪贴板内容未自动上传");
+}
+
+#[tokio::test]
 async fn manual_command_reports_failure_and_can_retry() {
     let server = common::start_server().await;
     let mut peer = peer(&server, ClipboardSnapshot::Empty).await;

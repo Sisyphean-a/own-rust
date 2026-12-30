@@ -7,7 +7,7 @@ services:
     container_name: syncclipboard-server-rust
     restart: unless-stopped
     ports:
-      - "5033:5033"
+      - "127.0.0.1:5033:5033"
     environment:
       - SYNCCLIPBOARD_USERNAME=admin
       - SYNCCLIPBOARD_PASSWORD=admin

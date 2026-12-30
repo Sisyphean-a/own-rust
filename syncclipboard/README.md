@@ -52,7 +52,7 @@ cargo build --profile desktop --no-default-features --features gui --bin synccli
 ```bash
 syncclipboard-server \
   --content-root ./runtime/server-root \
-  --port 5033 \
+  --bind 127.0.0.1 --port 5033 \
   --username admin \
   --password admin
 ```
@@ -68,7 +68,11 @@ syncclipboard-server \
 
 配置优先级：命令行 > 环境变量 `SYNCCLIPBOARD_USERNAME` / `SYNCCLIPBOARD_PASSWORD` > `appsettings.json` > 默认值。`appsettings.json` 支持官方模板中的注释、`Kestrel:Endpoints` 与 `AppSettings`，HTTPS 端点与证书路径会相对内容根目录解析。示例见 [appsettings.example.json](appsettings.example.json)。
 
-HTTPS：
+上面的示例仅供本机开发。省略 `--bind` 且未指定 Kestrel 端点时监听 `0.0.0.0`，缺省账号和密码均为 `admin`。对外提供服务前请设置独立密码，使用 HTTPS，或仅允许可信的 HTTPS 反向代理访问 HTTP 端口。启动警告不会阻止监听。
+
+显式设置的用户名和密码不能全为空白，用户名不能含冒号。历史保留设置 `MaxSavedHistoryCount` 和 `HistoryRetentionMinutes` 使用 0 到 4294967295 的整数（0 关闭对应限制），`ProtectTaggedRecords` 和 `ProtectTitledRecords` 使用 JSON 布尔值。无效配置会阻止启动，不会按默认保留策略执行清理。
+
+HTTPS（先通过环境变量或配置文件设置密码）：
 
 ```bash
 syncclipboard-server \
@@ -110,6 +114,8 @@ syncclipboard config path
 syncclipboard config set <KEY> <VALUE>
 ```
 
+配置有误时先用 `config path` 定位文件，即使 JSON 已损坏也能查看路径。JSON 可解析时，`config show` 隐藏密码，`config set` 在修改后校验整份配置，校验失败不写盘。只有设置 `start-at-login` 才会更新系统启动项。
+
 `KEY`：
 
 | Key | 说明 |
@@ -123,7 +129,7 @@ syncclipboard config set <KEY> <VALUE>
 | `ignore-certificate` | 忽略 HTTPS 证书错误 |
 | `use-proxy` | `on` 使用系统代理（回环地址自动直连） |
 | `start-at-login` | `on` 设置当前用户开机启动 |
-| `max-file-mb` | 单个 profile 大小上限（MB） |
+| `max-file-mb` | 单个 profile 大小上限（正整数 MB） |
 | `s3-bucket` / `s3-region` / `s3-prefix` / `s3-path-style` | S3 适配器配置；AccessKey/Secret 使用 `username`/`password` |
 
 客户端需要已配置的远端，不再提供内置服务端；如需在本机提供服务，请使用独立的 [`syncclipboard-server`](#服务端)。
@@ -213,7 +219,7 @@ cd syncclipboard
 docker compose up -d --build
 ```
 
-本地开发配置使用端口 `5033` 和示例账号 `admin/admin`，不要直接用于公网。
+本地开发配置仅向宿主机的 `127.0.0.1:5033` 发布端口，示例账号为 `admin/admin`。跨设备使用请按上面的部署步骤配置账号和网络。
 
 ## 测试
 

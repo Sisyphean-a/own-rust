@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -12,15 +13,19 @@ use crate::core::profile::{Profile, file_name_string, working_dir};
 use super::SyncEngine;
 
 impl SyncEngine {
-    pub(super) async fn write_profile_to_clipboard(&self, profile: &mut Profile) -> Result<()> {
-        let content = ClipboardWrite::from_profile(profile).await?;
+    pub(super) async fn write_profile_to_clipboard(&self, profile: &mut Profile) -> Result<u64> {
+        let content = Arc::new(ClipboardWrite::from_profile(profile).await?);
         let clipboard = self.clipboard.clone();
         let mut last_error = None;
         for attempt in 0..2 {
             let content = content.clone();
             let clipboard = clipboard.clone();
-            match tokio::task::spawn_blocking(move || clipboard.write(&content)).await {
-                Ok(Ok(())) => return Ok(()),
+            match tokio::task::spawn_blocking(move || {
+                clipboard.write(&content).map(|()| clipboard.sequence())
+            })
+            .await
+            {
+                Ok(Ok(sequence)) => return Ok(sequence),
                 Ok(Err(error)) => last_error = Some(error),
                 Err(error) => last_error = Some(error.into()),
             }

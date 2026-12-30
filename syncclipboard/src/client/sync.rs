@@ -49,6 +49,7 @@ struct EngineState {
     last_clipboard_profile: Option<String>,
     last_remote_profile: Option<String>,
     last_clipboard_sequence: u64,
+    upload_retry: Option<push::UploadRetry>,
 }
 
 #[derive(Clone, Copy, Debug)]
