@@ -328,7 +328,7 @@ unsafe extern "system" fn window_proc(
                     let bounds = unsafe { &*(lparam.0 as *const RECT) };
                     let moved = resize(window, *bounds, SWP_NOACTIVATE | SWP_NOZORDER);
                     if let Err(error) = moved.and_then(|()| panel.update_font()) {
-                        panel.error(error);
+                        panel.error(error.context("无法按当前屏幕缩放面板，请重新打开面板"));
                     }
                     panel.layout();
                     return LRESULT(0);
@@ -566,7 +566,7 @@ impl Panel {
                     self.entries.clear();
                     send(self.list, LB_RESETCONTENT, 0, 0);
                     let _ = unsafe { EnableWindow(self.paste, false) };
-                    self.error(error);
+                    self.error(error.context("搜索本地记录失败，请重新输入关键词"));
                 }
             }
             _ => (),
@@ -612,7 +612,7 @@ impl Panel {
                         );
                     }
                     if let Err(error) = self.update_thumbnails() {
-                        self.error(error);
+                        self.error(error.context("无法加载列表缩略图"));
                     }
                 }
             }
@@ -633,6 +633,7 @@ impl Panel {
         match self
             .store
             .content(id)
+            .context("未粘贴：无法读取这条记录，请重新打开面板后重试")
             .and_then(|content| self.target.start(content))
         {
             Ok(pending) => self.pending = Some((id, pending)),
@@ -649,9 +650,9 @@ impl Panel {
                     self.pending = None;
                     match promotion {
                         Ok(()) => self.dismiss(),
-                        Err(error) => {
-                            self.error(error.context("已发送粘贴，但未能更新本地历史顺序"))
-                        }
+                        Err(error) => self.error(
+                            error.context("已发送 Ctrl+V，但记录未置顶。请先确认是否已粘贴"),
+                        ),
                     }
                 }
                 Err(error) => {
@@ -671,12 +672,12 @@ impl Panel {
                 Ok(())
             });
             if let Err(error) = result {
-                self.error(error);
+                self.error(error.context("本地记录刷新失败，列表可能不是最新的"));
             }
         }
         self.update_hover();
         if let Err(error) = self.update_thumbnails() {
-            self.error(error);
+            self.error(error.context("无法加载列表缩略图"));
         }
     }
 
@@ -755,7 +756,7 @@ impl Panel {
                 .is_some_and(|(_, since)| now - since >= Duration::from_millis(475))
             && let Err(error) = self.open_detail(id, kind, image_file, cursor)
         {
-            self.error(error);
+            self.error(error.context("无法显示这条记录的预览"));
         }
     }
 

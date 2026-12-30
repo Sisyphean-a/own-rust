@@ -23,6 +23,9 @@ pub struct Change {
     pub task: String,
     pub path: String,
     pub base: i64,
+    /// 仅普通编辑携带，缺省时独立保留该版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_source: Option<String>,
     pub device: String,
     pub data: Option<String>,
 }
@@ -63,6 +66,7 @@ mod tests {
             task: "default".into(),
             path: "config.json".into(),
             base: 0,
+            edit_source: None,
             device: "device-a".into(),
             data: Some("aGVsbG8=".into()),
         };

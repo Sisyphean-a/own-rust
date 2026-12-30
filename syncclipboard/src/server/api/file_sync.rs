@@ -99,6 +99,7 @@ pub(super) async fn apply_file_sync_change(
         path,
         base,
         device,
+        edit_source,
         data,
     } = change;
     if task.trim().is_empty() || path.trim().is_empty() {
@@ -114,7 +115,14 @@ pub(super) async fn apply_file_sync_change(
 
     let store = state.file_sync.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        store.apply_change(&task, &path, base, &device, decoded.as_deref())
+        store.apply_edit(
+            &task,
+            &path,
+            base,
+            &device,
+            decoded.as_deref(),
+            edit_source.as_deref(),
+        )
     })
     .await;
     match outcome {

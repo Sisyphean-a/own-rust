@@ -210,10 +210,31 @@ async fn offline_start_reconnect_conflict_delete_restore() {
     right.command(join(home.clone())).await.unwrap();
     assert_eq!(fs::read(&path).unwrap(), fs::read(&copy).unwrap());
     assert!(!home.join("auth.json").exists());
+    for text in ["draft\ntwo\nthree\n", "middle\ntwo\nthree\n"] {
+        fs::write(&path, text).unwrap();
+        refresh(&mut left).await;
+        refresh(&mut left).await;
+        refresh(&mut right).await;
+        assert_eq!(fs::read_to_string(&copy).unwrap(), text);
+    }
+    left.command(Action::History("pi".into(), "rules.md".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        left.status()
+            .history
+            .iter()
+            .map(|h| h.version)
+            .collect::<Vec<_>>(),
+        [3, 1]
+    );
     fs::write(&path, "A\ntwo\nthree\n").unwrap();
-    fs::write(&copy, "one\ntwo\nB\n").unwrap();
+    fs::write(&copy, "middle\ntwo\nB\n").unwrap();
+    drop(right);
     refresh(&mut left).await;
     refresh(&mut left).await;
+    // 服务端已回收 v3，离线设备重启后仍能基于本地副本自动合并。
+    right = Session::open(&b, &config, true).await.unwrap();
     refresh(&mut right).await;
     refresh(&mut right).await;
     refresh(&mut left).await;
@@ -252,6 +273,24 @@ async fn offline_start_reconnect_conflict_delete_restore() {
     refresh(&mut right).await;
     assert_eq!(fs::read(&copy).unwrap(), b"one\ntwo\nthree\n");
     assert!(right.status().files[0].version > version);
+    let bases = fs::read_dir(b.data_dir.join("file-sync"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("bases");
+    assert_eq!(fs::read_dir(&bases).unwrap().count(), 1);
+    // 没有共同副本时，即使改动分属不同行也不自动覆盖。
+    fs::remove_dir_all(&bases).unwrap();
+    fs::write(&path, "new\ntwo\nthree\n").unwrap();
+    fs::write(&copy, "one\ntwo\nlocal\n").unwrap();
+    refresh(&mut left).await;
+    refresh(&mut left).await;
+    refresh(&mut right).await;
+    refresh(&mut right).await;
+    assert_eq!(right.status().phases["pi"], TaskPhase::Conflict);
+    assert_eq!(fs::read(&copy).unwrap(), b"one\ntwo\nlocal\n");
     assert!(
         right
             .command(Action::Join(Task {

@@ -92,6 +92,8 @@ struct Binding {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Store {
+    #[serde(default)]
+    edit_source: String,
     bindings: BTreeMap<String, Binding>,
 }
 
@@ -150,6 +152,10 @@ impl Session {
             catalog: BTreeMap::new(),
             pending: Default::default(),
         };
+        if result.store.edit_source.is_empty() {
+            result.store.edit_source = uuid::Uuid::new_v4().to_string();
+            result.save()?;
+        }
         result.tasks();
         Ok(result)
     }
@@ -167,6 +173,39 @@ impl Session {
         serde_json::to_writer(temp.as_file_mut(), &self.store)?;
         temp.as_file().sync_all()?;
         temp.persist(self.dir.join("state.json"))?;
+        Ok(())
+    }
+    // 基线按内容复用。先落盘再发布 state.json，旧副本只在状态提交后清理。
+    fn cache_base(&self, hash: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(digest(bytes) == hash, "同步基线内容不一致");
+        let dir = self.dir.join("bases");
+        fs::create_dir_all(&dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        std::io::Write::write_all(&mut tmp, bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join(hash))?;
+        Ok(())
+    }
+    fn prune_bases(&self) -> Result<()> {
+        let dir = self.dir.join("bases");
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        let keep: BTreeSet<_> = self
+            .store
+            .bindings
+            .values()
+            .flat_map(|b| b.base.values().filter_map(|h| h.hash.as_deref()))
+            .collect();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str()
+                && crate::core::hash::is_valid_sha256(name)
+                && !keep.contains(name)
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
         Ok(())
     }
     fn bind(&mut self, mut task: Task, editing: bool, creating: bool) -> Result<()> {
@@ -251,7 +290,7 @@ impl Session {
         }
         self.pending.retain(|(n, _), _| *n != name);
         self.tasks();
-        Ok(())
+        self.prune_bases()
     }
     async fn download(&self, hash: Option<&String>) -> Result<Option<Vec<u8>>> {
         let Some(hash) = hash else { return Ok(None) };
@@ -270,13 +309,21 @@ impl Session {
         ensure!(digest(&bytes) == *hash, "下载校验失败");
         Ok(Some(bytes))
     }
-    async fn push(&self, task: &Task, path: &str, base: i64, data: Option<&[u8]>) -> Result<Head> {
+    async fn push(
+        &self,
+        task: &Task,
+        path: &str,
+        base: i64,
+        data: Option<&[u8]>,
+        edit_source: Option<&str>,
+    ) -> Result<Head> {
         let change = Change {
             task: task.name.clone(),
             path: path.into(),
             base,
             data: data.map(|b| STANDARD.encode(b)),
             device: self.device.clone(),
+            edit_source: edit_source.map(str::to_owned),
         };
         let head: Head = self
             .api
@@ -305,7 +352,7 @@ impl Session {
         previous: Option<Conflict>,
     ) -> Result<()> {
         let base = self.store.bindings[&task.name].base.get(path);
-        let local = disk::read(task, path)?;
+        let mut local = disk::read(task, path)?;
         let hash = local.as_deref().map(digest);
         let version = remote.map_or(0, |h| h.version);
         let key = (task.name.clone(), path.to_string());
@@ -325,11 +372,23 @@ impl Session {
         }
         let head = if equal {
             if base.is_some_and(|h| h.version == version) || remote.is_none() {
+                if let (Some(hash), Some(bytes)) = (&hash, &local)
+                    && !self.dir.join("bases").join(hash).try_exists()?
+                {
+                    self.cache_base(hash, bytes)?;
+                }
                 return Ok(());
             }
             remote.unwrap().clone()
         } else if remote.is_none() || base.is_some_and(|h| h.version == version) {
-            self.push(task, path, version, local.as_deref()).await?
+            self.push(
+                task,
+                path,
+                version,
+                local.as_deref(),
+                Some(&self.store.edit_source),
+            )
+            .await?
         } else {
             let r = remote.unwrap();
             if let Some(c) = previous
@@ -359,22 +418,36 @@ impl Session {
                     bytes.as_deref(),
                     &self.dir.join("backups"),
                 )?;
+                local = bytes;
                 r.clone()
             } else if chosen == Some(true) {
                 ensure!(disk::read(task, path)? == local, "文件已变化，请重新选择");
-                self.push(task, path, version, local.as_deref()).await?
+                self.push(task, path, version, local.as_deref(), None)
+                    .await?
             } else {
                 let merged = if let (Some(old), Some(l), Some(d)) =
                     (base.and_then(|b| b.hash.as_ref()), &local, &bytes)
                 {
-                    let raw = self.download(Some(old)).await?.unwrap();
-                    file_merge::merge(path, &raw, l, d)
+                    ensure!(
+                        crate::core::hash::is_valid_sha256(old),
+                        "无效的同步基线标识"
+                    );
+                    match fs::read(self.dir.join("bases").join(old)) {
+                        Ok(raw) => {
+                            ensure!(digest(&raw) == *old, "同步基线校验失败");
+                            file_merge::merge(path, &raw, l, d)
+                        }
+                        // 无共同副本时交给用户对比，不推断任何一侧优先。
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e.into()),
+                    }
                 } else {
                     None
                 };
                 if let Some(m) = merged {
-                    let h = self.push(task, path, version, Some(&m)).await?;
+                    let h = self.push(task, path, version, Some(&m), None).await?;
                     disk::replace(task, path, &local, Some(&m), &self.dir.join("backups"))?;
+                    local = Some(m);
                     h
                 } else {
                     let preview = file_merge::diff(
@@ -393,6 +466,9 @@ impl Session {
                 }
             }
         };
+        if let Some(hash) = &head.hash {
+            self.cache_base(hash, local.as_deref().context("缺少同步基线内容")?)?;
+        }
         self.pending.remove(&key);
         self.dirty = true;
         self.store
@@ -528,6 +604,7 @@ impl Session {
         }
         if self.dirty {
             self.save()?;
+            self.prune_bases()?;
             self.dirty = false;
         }
         Ok(errors)
@@ -557,7 +634,7 @@ impl Session {
                 self.status.conflicts.retain(|c| c.task != name);
                 self.status.files.retain(|h| h.task != name);
                 self.pending.retain(|(n, _), _| *n != name);
-                return Ok(());
+                return self.prune_bases();
             }
             Action::Choose(c, v) => {
                 ensure!(self.status.conflicts.contains(&c), "冲突已变化，请重新检查");
@@ -595,7 +672,8 @@ impl Session {
                     "文件已改变，请先完成同步"
                 );
                 let old = self.download(h.hash.as_ref()).await?;
-                self.push(task, &h.path, version, old.as_deref()).await?;
+                self.push(task, &h.path, version, old.as_deref(), None)
+                    .await?;
                 self.status.history.clear();
             }
         }

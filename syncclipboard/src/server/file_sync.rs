@@ -1,6 +1,6 @@
 //! 独立 SQLite 文件版本存储与内容寻址 blob 存储。
 //!
-//! 版本记录只追加不修改；内容按大写 SHA-256 去重，写入使用同目录临时文件
+//! 同源普通编辑按固定窗口保留最新记录；内容按大写 SHA-256 去重，写入使用同目录临时文件
 //! 原子替换并校验完整性。版本 CAS 在 SQLite `BEGIN IMMEDIATE` 事务中完成。
 
 use std::fs::{self, File};
@@ -51,12 +51,21 @@ impl FileSyncStore {
                 Time INTEGER NOT NULL,
                 PRIMARY KEY (Task, Path, Version)
             );
+            CREATE INDEX IF NOT EXISTS FileSyncHash ON FileSyncVersions(Hash);
+            CREATE TABLE IF NOT EXISTS FileSyncGarbage (Hash TEXT PRIMARY KEY NOT NULL);
+            CREATE TABLE IF NOT EXISTS FileSyncWindows (
+                Task TEXT NOT NULL, Path TEXT NOT NULL, Version INTEGER NOT NULL,
+                Source TEXT NOT NULL, Started INTEGER NOT NULL,
+                PRIMARY KEY (Task, Path)
+            );
             "#,
         )?;
-        Ok(Self {
+        let store = Self {
             connection: Mutex::new(connection),
             blob_dir,
-        })
+        };
+        store.collect_garbage(&mut *store.lock_connection()?);
+        Ok(store)
     }
 
     pub fn list_heads(&self) -> Result<Vec<Head>> {
@@ -111,6 +120,18 @@ impl FileSyncStore {
         device: &str,
         data: Option<&[u8]>,
     ) -> Result<ApplyOutcome> {
+        self.apply_edit(task, path, base, device, data, None)
+    }
+
+    pub(crate) fn apply_edit(
+        &self,
+        task: &str,
+        path: &str,
+        base: i64,
+        device: &str,
+        data: Option<&[u8]>,
+        edit_source: Option<&str>,
+    ) -> Result<ApplyOutcome> {
         if let Some(data) = data
             && data.len() > MAX_FILE_SIZE
         {
@@ -135,6 +156,41 @@ impl FileSyncStore {
             None => None,
         };
         let time = unix_time();
+        let mut retired = false;
+        // 窗口只属于紧邻的上一版。旧客户端、恢复、删除及重建都会截断窗口。
+        let window = transaction.query_row(
+            "DELETE FROM FileSyncWindows WHERE Task=?1 AND Path=?2 RETURNING Version, Source, Started",
+            params![task, path],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        ).optional()?;
+        if let Some(source) = edit_source.filter(|s| !s.is_empty())
+            && file_hash.is_some()
+            && let Some(previous) = current.filter(|h| h.hash.is_some())
+        {
+            let mut started = time;
+            if let Some((version, owner, start)) = window
+                && version == base
+                && owner == source
+                && previous.device == device
+                && time >= previous.time
+                && (0..1800).contains(&(time - start))
+            {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO FileSyncGarbage(Hash) VALUES (?1)",
+                    params![previous.hash],
+                )?;
+                retired = true;
+                transaction.execute(
+                    "DELETE FROM FileSyncVersions WHERE Task=?1 AND Path=?2 AND Version=?3",
+                    params![task, path, base],
+                )?;
+                started = start;
+            }
+            transaction.execute(
+                "INSERT INTO FileSyncWindows (Task, Path, Version, Source, Started) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![task, path, next_version, source, started],
+            )?;
+        }
         transaction.execute(
             r#"
             INSERT INTO FileSyncVersions (Task, Path, Version, Hash, Device, Time)
@@ -143,6 +199,9 @@ impl FileSyncStore {
             params![task, path, next_version, file_hash.as_deref(), device, time],
         )?;
         transaction.commit()?;
+        if retired {
+            self.collect_garbage(&mut connection);
+        }
         Ok(ApplyOutcome::Applied(Head {
             task: task.to_string(),
             path: path.to_string(),
@@ -151,6 +210,46 @@ impl FileSyncStore {
             device: device.to_string(),
             time,
         }))
+    }
+
+    // 历史已提交，回收失败不能让客户端误判提交结果。队列随版本事务持久化。
+    fn collect_garbage(&self, connection: &mut Connection) {
+        if let Err(error) = self.drain_garbage(connection) {
+            tracing::warn!(%error, "文件同步内容回收失败，将在下次合并或启动时重试");
+        }
+    }
+
+    fn drain_garbage(&self, connection: &mut Connection) -> Result<()> {
+        // 在写锁内重查所有任务的引用，避免并发提交重新使用相同内容。
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut query = tx.prepare("SELECT Hash FROM FileSyncGarbage")?;
+        let hashes = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        for hash in hashes {
+            if !hash::is_valid_sha256(&hash) {
+                bail!("无效的待回收内容标识");
+            }
+            let used: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM FileSyncVersions WHERE Hash=?1)",
+                [&hash],
+                |row| row.get(0),
+            )?;
+            if !used {
+                match fs::remove_file(self.blob_dir.join(&hash)) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::NotFound => (),
+                    Err(e) => {
+                        tracing::warn!(%e, %hash, "文件同步内容暂未回收，将重试");
+                        continue;
+                    }
+                }
+            }
+            tx.execute("DELETE FROM FileSyncGarbage WHERE Hash=?1", [&hash])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 读取并校验内容；不存在返回 `None`，内容损坏返回错误。
@@ -330,6 +429,85 @@ mod tests {
             .filter(|entry| entry.path().is_file())
             .count();
         assert_eq!(blob_count, 1);
+    }
+
+    #[test]
+    fn edit_windows_keep_recovery_points_and_advance_cas() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_store(temp.path());
+        let edit = |base, source| {
+            applied(
+                store
+                    .apply_edit("t", "p", base, "pc", Some(&[base as u8]), source)
+                    .unwrap(),
+            )
+        };
+        let initial = edit(0, Some("a"));
+        let middle = edit(1, Some("a"));
+        let latest = edit(2, Some("a"));
+        assert_eq!(latest.version, 3);
+        assert_eq!(store.history("t", "p").unwrap(), vec![initial, latest]);
+        assert_eq!(
+            store.read_data(middle.hash.as_ref().unwrap()).unwrap(),
+            None
+        );
+        assert!(matches!(
+            store
+                .apply_edit("t", "p", 2, "pc", Some(b"old"), Some("a"))
+                .unwrap(),
+            ApplyOutcome::Conflict(_)
+        ));
+        // 窗口起点已满半小时，即使前一次保存刚完成也要留下恢复点。
+        store
+            .lock_connection()
+            .unwrap()
+            .execute(
+                "UPDATE FileSyncWindows SET Started=?1",
+                [unix_time() - 1800],
+            )
+            .unwrap();
+        edit(3, Some("a"));
+        edit(4, Some("b"));
+        edit(5, Some("a"));
+        edit(6, None);
+        edit(7, Some("a"));
+        edit(8, Some("a"));
+        let versions: Vec<_> = store
+            .history("t", "p")
+            .unwrap()
+            .iter()
+            .map(|h| h.version)
+            .collect();
+        assert_eq!(versions, [1, 3, 4, 5, 6, 7, 9]);
+    }
+
+    #[test]
+    fn retiring_a_blob_preserves_other_tasks_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_store(temp.path());
+        let shared = applied(
+            store
+                .apply_change("other", "file", 0, "pc", Some(b"shared"))
+                .unwrap(),
+        );
+        store.apply_change("other", "file", 1, "pc", None).unwrap();
+        for (base, bytes) in [b"first".as_slice(), b"shared", b"latest"]
+            .into_iter()
+            .enumerate()
+        {
+            applied(
+                store
+                    .apply_edit("t", "p", base as i64, "pc", Some(bytes), Some("a"))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            store
+                .read_data(shared.hash.as_ref().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(b"shared".as_slice())
+        );
     }
 
     #[test]

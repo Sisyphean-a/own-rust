@@ -29,7 +29,7 @@ impl PasteTarget {
         if let Some(paths) = paths {
             ensure!(
                 paths.iter().all(|path| path.exists()),
-                "剪贴板中的一个或多个文件已不存在"
+                "未粘贴：找不到部分文件。请确认文件位置后重新复制。"
             );
         }
         self.activate()?;
@@ -40,23 +40,40 @@ impl PasteTarget {
     }
 
     pub fn complete(&self, paste: &PendingPaste) -> Result<bool> {
-        if !self.is_active() || modifiers_held() {
+        if !self.is_active() {
             ensure!(
                 Instant::now() < paste.deadline,
-                "未能恢复原窗口焦点，或修饰键仍按住，未执行粘贴"
+                "未粘贴：未能切回原输入位置。请点击要粘贴的位置，再打开面板。"
+            );
+            return Ok(false);
+        }
+        if let Some(key) = held_modifier() {
+            ensure!(
+                Instant::now() < paste.deadline,
+                "未粘贴：{key} 键仍按着。请松开后重试。"
             );
             return Ok(false);
         }
         let clipboard = create_clipboard();
-        write_local_history_replay(&paste.content).context("无法把条目写入剪贴板")?;
+        write_local_history_replay(&paste.content)
+            .context("未粘贴：无法写入系统剪贴板，请稍后重试")?;
         let sequence = clipboard.sequence();
         ensure!(
-            clipboard.is_local_history_replay()?,
-            "剪贴板已被其他程序更新，未发送粘贴"
+            clipboard
+                .is_local_history_replay()
+                .context("未粘贴：无法核对剪贴板内容，请重试")?,
+            "未粘贴：剪贴板内容已被替换。请重新选择记录粘贴。"
         );
         ensure!(
-            self.is_active() && !modifiers_held() && clipboard.sequence() == sequence,
-            "焦点、修饰键或剪贴板已变化，未发送粘贴"
+            self.is_active(),
+            "未粘贴：输入焦点已改变。请点击要粘贴的位置，再打开面板。"
+        );
+        if let Some(key) = held_modifier() {
+            bail!("未粘贴：检测到 {key} 键按下。请松开后重试。");
+        }
+        ensure!(
+            clipboard.sequence() == sequence,
+            "未粘贴：剪贴板刚刚又有更新。请重新选择记录粘贴。"
         );
         send_paste()?;
         Ok(true)
@@ -72,7 +89,10 @@ pub(super) struct PasteTarget {
 impl PasteTarget {
     pub fn new(window: HWND) -> Result<Self> {
         let thread = unsafe { GetWindowThreadProcessId(window, None) };
-        ensure!(thread != 0, "打开面板前的窗口已关闭");
+        ensure!(
+            thread != 0,
+            "原窗口已关闭。请点击要粘贴的位置，再打开面板。"
+        );
         let focus = focused_control(thread);
         Ok(Self {
             window,
@@ -83,7 +103,10 @@ impl PasteTarget {
 
     fn activate(&self) -> Result<()> {
         let thread = unsafe { GetWindowThreadProcessId(self.window, None) };
-        ensure!(thread == self.thread, "原窗口已关闭，未执行粘贴");
+        ensure!(
+            thread == self.thread,
+            "未粘贴：原窗口已关闭。请在目标窗口重新打开面板。"
+        );
         // 跨线程激活可能异步完成，只有实际恢复焦点后才写入剪贴板。
         let _ = unsafe { SetForegroundWindow(self.window) };
         Ok(())
@@ -107,10 +130,16 @@ fn focused_control(thread: u32) -> Option<HWND> {
     (!info.hwndFocus.is_invalid()).then_some(info.hwndFocus)
 }
 
-fn modifiers_held() -> bool {
-    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .into_iter()
-        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+fn held_modifier() -> Option<&'static str> {
+    [
+        (VK_CONTROL, "Ctrl"),
+        (VK_SHIFT, "Shift"),
+        (VK_MENU, "Alt"),
+        (VK_LWIN, "左 Win"),
+        (VK_RWIN, "右 Win"),
+    ]
+    .into_iter()
+    .find_map(|(key, name)| (unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0).then_some(name))
 }
 
 fn send_paste() -> Result<()> {
@@ -136,7 +165,7 @@ fn send_paste() -> Result<()> {
         if sent != 0 {
             unsafe { SendInput(&events[2..], size_of::<INPUT>() as i32) };
         }
-        bail!("Windows 未接受自动粘贴（目标可能以管理员权限运行）；条目已放入剪贴板");
+        bail!("Windows 未完整发送 Ctrl+V。内容已复制，若未粘贴请手动按 Ctrl+V。");
     }
     Ok(())
 }

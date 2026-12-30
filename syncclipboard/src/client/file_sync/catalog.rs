@@ -52,7 +52,9 @@ impl Session {
                 },
                 "远端已有同名任务或清单发生变化，请移除本机绑定后重新加入"
             );
-            self.push(task, MANIFEST, base, Some(&bytes)).await?.version
+            self.push(task, MANIFEST, base, Some(&bytes), None)
+                .await?
+                .version
         };
         if version != base {
             self.store.bindings.get_mut(&task.name).unwrap().published = Some(version);
